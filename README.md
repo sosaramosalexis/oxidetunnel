@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="OxideTunnel logo" width="220">
+</p>
+
 # OxideTunnel
 
 A VPN-style exit proxy built on [OpenTunnel](https://github.com/anomalyco/opentunnel), written
