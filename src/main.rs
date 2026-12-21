@@ -87,6 +87,7 @@ OPTIONS:
     --local-only               only run the local proxy listener and dashboard (debugging; no OpenTunnel)
     --delete-tunnel            delete the tunnel for PROFILE on the relay and locally, then exit
     --hash-password <PW>       print hex(SHA-224(PW)) and exit
+    -V, --version              print the version and exit
     -h, --help                 show this help
 
 The sing-box profile and the dashboard contain the access key; keep them private.
@@ -109,6 +110,7 @@ struct Args {
     no_qr: bool,
     local_only: bool,
     delete_tunnel: bool,
+    version: bool,
     help: bool,
 }
 
@@ -138,6 +140,7 @@ where
             "--no-qr" => parsed.no_qr = true,
             "--local-only" => parsed.local_only = true,
             "--delete-tunnel" => parsed.delete_tunnel = true,
+            "-V" | "--version" => parsed.version = true,
             "-h" | "--help" => parsed.help = true,
             other => return Err(format!("unknown argument '{other}' (try --help)")),
         }
@@ -477,6 +480,10 @@ async fn real_main() -> Result<(), AnyError> {
     let args = parse_args(env::args().skip(1))?;
     if args.help {
         print!("{HELP}");
+        return Ok(());
+    }
+    if args.version {
+        println!("oxidetunnel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if let Some(password) = args.hash_password.as_deref() {

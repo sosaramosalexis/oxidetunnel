@@ -235,59 +235,11 @@ fn http_request(host: &str, port: u16, method: &str, path: &str) -> Result<Strin
 }
 
 fn build_tray_icon() -> tray_icon::Icon {
-    // 32x32 RGBA: a light rounded square with a dark ring ("O"), transparent
-    // outside. Generated in code so the tray button needs no extra asset.
+    // 32x32 RGBA pixels rendered from the OxideTunnel logo by
+    // packaging/windows/make-icon.ps1.
     const SIZE: u32 = 32;
-    let s = SIZE as f32;
-    let radius = s * 0.22;
-    let center = (s - 1.0) / 2.0;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fx = x as f32;
-            let fy = y as f32;
-            if !inside_rounded_square(fx, fy, s, 1.0, radius) {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let dx = fx - center;
-            let dy = fy - center;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let outer = s * 0.32;
-            let inner = s * 0.16;
-            if distance <= outer && distance >= inner {
-                rgba.extend_from_slice(&[10, 10, 10, 255]);
-            } else {
-                rgba.extend_from_slice(&[232, 232, 232, 255]);
-            }
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).expect("tray icon is valid")
-}
-
-fn inside_rounded_square(x: f32, y: f32, size: f32, inset: f32, radius: f32) -> bool {
-    let min = inset;
-    let max = size - inset;
-    if x < min || x > max || y < min || y > max {
-        return false;
-    }
-    let nearest_x = if x < min + radius {
-        min + radius
-    } else if x > max - radius {
-        max - radius
-    } else {
-        x
-    };
-    let nearest_y = if y < min + radius {
-        min + radius
-    } else if y > max - radius {
-        max - radius
-    } else {
-        y
-    };
-    let dx = x - nearest_x;
-    let dy = y - nearest_y;
-    dx * dx + dy * dy <= radius * radius
+    let rgba = include_bytes!("../../assets/tray-32.rgba");
+    tray_icon::Icon::from_rgba(rgba.to_vec(), SIZE, SIZE).expect("tray icon is valid")
 }
 
 fn config_path() -> PathBuf {
@@ -444,13 +396,14 @@ fn start_engine(settings: &[(String, String)]) -> Result<Child, String> {
 }
 
 fn splash_html(target: &str) -> String {
+    const LOGO_B64: &str = include_str!("../../assets/logo-64.b64");
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="1;url={target}"><title>OxideTunnel</title>
 <style>body{{margin:0;height:100vh;display:grid;place-items:center;background:#0a0a0a;color:#e8e8e8;font:13px "Cascadia Mono",Consolas,monospace}}
-.box{{text-align:center}}.logo{{width:42px;height:42px;margin:0 auto 16px;border-radius:2px;display:grid;place-items:center;
-background:#e8e8e8;color:#0a0a0a;font-weight:700;font-size:22px}}
+.box{{text-align:center}}.logo{{width:56px;height:56px;margin:0 auto 16px;border-radius:4px;display:block}}
 p{{color:#747474;font-size:12px}}</style></head>
-<body><div class="box"><div class="logo">O</div><div>starting oxidetunnel...</div><p>connecting to the local dashboard</p></div></body></html>"#
+<body><div class="box"><img class="logo" src="data:image/png;base64,{logo}" alt=""><div>starting oxidetunnel...</div><p>connecting to the local dashboard</p></div></body></html>"#,
+        logo = LOGO_B64.trim()
     )
 }
 
