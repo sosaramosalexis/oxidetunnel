@@ -33,6 +33,30 @@ home LAN / the internet via the computer
 <sub>The real dashboard UI rendered with demo data: the tunnel hostname, visitor/LAN IPs and MAC
 addresses are examples. The QR code is hidden until revealed; the access key is masked.</sub>
 
+## Install
+
+### Windows (installer from the release page)
+
+Download **`oxidetunnel-setup-0.1.0.exe`** from the
+[latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest) and run it.
+No Rust toolchain is needed on Windows. The installer runs per-user (no admin rights), adds a
+Start Menu shortcut **OxideTunnel**, an optional desktop icon, a **taskbar tray button**
+(notification area) to start/stop the VPN, the background service that starts at sign-in, and
+an uninstaller in *Settings → Apps*. If SmartScreen warns about an unknown publisher, choose
+*More info → Run anyway* (the installer is unsigned).
+
+### Ubuntu / Debian server (one line)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash
+# with options (anything after -- goes to install.sh):
+curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home --ui 0.0.0.0:8787
+```
+
+This downloads the source from GitHub, installs the build prerequisites and Rust (rustup,
+minimal) if missing, builds OxideTunnel, installs the `oxidetunnel` systemd service, and
+prints the dashboard details. From a clone, `sudo ./packaging/ubuntu/install.sh` does the same.
+
 ## Features
 
 - **One-command setup** — `oxidetunnel` embeds the OpenTunnel client: it creates a tunnel and
@@ -256,10 +280,11 @@ Remove-Item .\sing-box-android.json
 This deletes the tunnel on the relay and the local identity for the profile. The next run
 creates a new tunnel with a new hostname.
 
-### Windows app + installer (recommended)
+### Windows app + installer
 
-On Windows the project also builds **`oxidetunnel-app.exe`**, a native desktop app whose window
-(the system WebView2 view) hosts the dashboard, bundled into a normal setup program:
+**End users:** download `oxidetunnel-setup-0.1.0.exe` from the
+[latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest) — see
+[Install](#install) above. To build the app and installer from source instead:
 
 ```powershell
 # prerequisites: Rust (MSVC toolchain), Windows SDK (rc.exe), Inno Setup 6
@@ -267,23 +292,33 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1
 # -> dist\oxidetunnel-setup-0.1.0.exe
 ```
 
-Run `dist\oxidetunnel-setup-0.1.0.exe` (if SmartScreen warns about an unknown publisher, choose
-*More info → Run anyway*; the installer is unsigned). What it does:
+The installer:
 
 - installs per-user to `%LOCALAPPDATA%\Programs\oxidetunnel` (no admin rights needed) with a
-  Start Menu shortcut **oxidetunnel**, an optional desktop icon, and an uninstaller in
+  Start Menu shortcut **OxideTunnel**, an optional desktop icon, and an uninstaller in
   *Settings → Apps*;
 - optionally (checked by default) registers and starts the hidden background task
   **`oxidetunnel`** — the engine starts at sign-in and restarts if it exits;
 - keeps your existing `%APPDATA%\oxidetunnel\oxidetunnel.env` and tunnel identity across
   reinstalls; first run creates the config with a random access key.
 
-The desktop app opens the dashboard in its own window and works in two modes:
+**The app and its taskbar tray button.** `oxidetunnel-app.exe` opens the dashboard in its own
+window (system WebView2) and puts an **OxideTunnel button in the taskbar notification area**:
+
+- **Left click** the tray button (or double click) → opens/focuses the window.
+- **Right click** → menu: **Open OxideTunnel**, **Start VPN (on)**, **Stop VPN (off)**,
+  **Quit OxideTunnel**. Start/Stop call the engine's local API (`/api/vpn/on` /
+  `/api/vpn/off`), so you can switch the VPN on or off straight from the taskbar without
+  opening the window.
+- **Closing the window hides it to the tray** (the app keeps running, and the tray button
+  stays available). Use *Quit OxideTunnel* in the tray menu to exit the app.
+
+The app works in two engine modes:
 
 - **Background engine already running** (from the task at sign-in): the app attaches to its
-  dashboard; closing the window leaves the engine running.
-- **Engine not running**: the app starts `oxidetunnel.exe` from its install folder, hidden, and
-  stops it again when you close the window. The window shows *Starting oxidetunnel…* for a
+  dashboard; quitting the app leaves the background engine/VPN running.
+- **Engine not running**: the app starts `oxidetunnel.exe` from its install folder, hidden,
+  and stops it again when you quit the app. The window shows *starting oxidetunnel…* for a
   second until the engine is ready (about a minute on the very first run, while the tunnel
   certificate is issued).
 
@@ -345,7 +380,14 @@ network allows — make sure outbound access to `opentunnel.xyz` is permitted th
 ## Ubuntu / Debian server: install as a service
 
 On an Ubuntu/Debian server the same binary runs as an always-on systemd service (no inbound
-ports need to be opened; it only makes outbound TLS connections to the OpenTunnel relay):
+ports need to be opened; it only makes outbound TLS connections to the OpenTunnel relay).
+The quickest way is the one-line installer from [Install](#install):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash
+```
+
+From a clone of the repository:
 
 ```bash
 sudo ./packaging/ubuntu/install.sh                       # loopback dashboard + SSH tunnel
@@ -503,12 +545,12 @@ serves the profile, and a TLS connection with a proxy CONNECT reaches a local ec
 | `src/main.rs` | CLI, embedded OpenTunnel client (provisioning + bridge), sing-box profile writer, phone-setup HTTP server + terminal QR code, localhost dashboard server |
 | `src/wire.rs` | Minimal proxy handshake parser (the open `trojan` wire format that sing-box's outbound speaks; TCP CONNECT) |
 | `src/lan.rs` | Reads the computer's ARP / neighbor table (`arp -a`, `ip neigh show`) for the LAN devices card |
-| `src/bin/oxidetunnel-app.rs` | Windows desktop app (feature `gui`): native window hosting the dashboard, starts/attaches to the engine |
+| `src/bin/oxidetunnel-app.rs` | Windows desktop app (feature `gui`): native window hosting the dashboard, taskbar tray button (Start VPN / Stop VPN / Open / Quit), starts/attaches to the engine |
 | `build.rs`, `assets/` | Embeds the app icon and version info into the Windows executables; icon source |
 | `ui/index.html` | Dashboard page embedded into the binary (no external assets) |
 | `packaging/windows/` | Inno Setup script, `build.ps1` (builds app + installer), icon generator, installed-task scripts |
 | `config/sing-box-android.json` | sing-box profile template with `__TUNNEL_HOST__` / `__ACCESS_KEY__` placeholders |
-| `packaging/ubuntu/` | systemd unit, example env file, `install.sh`, `uninstall.sh` for Ubuntu/Debian servers |
+| `packaging/ubuntu/` | systemd unit, example env file, `install.sh` / `uninstall.sh`, and `get.sh` (one-line installer) for Ubuntu/Debian servers |
 | `scripts/smoke-local.ps1` | Tests the exit-proxy listener without OpenTunnel |
 | `scripts/smoke-ui.ps1` | Tests the dashboard + live access-key rotation in `--local-only` mode |
 | `scripts/smoke-e2e.ps1` | Tests the full path through the public relay: setup URL serves the profile, TLS → proxy CONNECT reaches a local echo server |

@@ -10,7 +10,7 @@ build = "build.rs"
 default = []
 # Windows desktop app window (src/bin/oxidetunnel-app.rs). Not needed for the
 # engine or the Ubuntu server install.
-gui = ["dep:tao", "dep:wry"]
+gui = ["dep:tao", "dep:tray-icon", "dep:wry"]
 
 [[bin]]
 name = "oxidetunnel"
@@ -33,6 +33,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [target.'cfg(windows)'.dependencies]
 tao = { version = "0.38", optional = true }
+tray-icon = { version = "0.28", optional = true }
 wry = { version = "0.58", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]

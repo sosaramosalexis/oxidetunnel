@@ -1,27 +1,33 @@
 //! OxideTunnel desktop app (Windows): a native window that hosts the local
-//! dashboard served by the OxideTunnel engine in a WebView2 view.
+//! dashboard served by the OxideTunnel engine in a WebView2 view, plus a
+//! system-tray button on the taskbar to start/stop the VPN.
 //!
 //! - Reads `%APPDATA%\oxidetunnel\oxidetunnel.env` (override with `OXIDETUNNEL_CONFIG`),
 //!   creating it with a random access key on first run.
 //! - If the engine is not already running (for example from the background task
-//!   installed at logon), starts `oxidetunnel.exe` from the same folder, hidden,
-//!   and stops it again when the window closes.
-//! - If the engine is already running, it simply attaches to its dashboard and
-//!   closing the window leaves the background service running.
+//!   installed at logon), starts `oxidetunnel.exe` from the same folder, hidden.
+//!   Quitting the app stops an engine it started itself; an engine owned by the
+//!   background task keeps running.
+//! - Closing the window hides it to the tray. The tray button (notification area):
+//!   left click opens the window; right click: Open, Start VPN (on), Stop VPN (off),
+//!   Quit. Start/Stop call the engine's local API (`/api/vpn/on`, `/api/vpn/off`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
-use tao::window::WindowBuilder;
+use tao::window::{Window, WindowBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use wry::WebViewBuilder;
 
 #[cfg(windows)]
@@ -51,7 +57,7 @@ fn main() {
     let probe_host = if host.is_empty() || host == "0.0.0.0" || host == "::" {
         "127.0.0.1".to_string()
     } else {
-        host
+        host.clone()
     };
     let dashboard_url = format!("http://{probe_host}:{port}/");
 
@@ -92,20 +98,196 @@ fn main() {
         }
     };
 
+    // --- system tray button (taskbar notification area) ----------------------
+    let open_item = MenuItem::with_id("open", "Open OxideTunnel", true, None);
+    let start_item = MenuItem::with_id("start", "Start VPN  (on)", true, None);
+    let stop_item = MenuItem::with_id("stop", "Stop VPN  (off)", true, None);
+    let quit_item = MenuItem::with_id("quit", "Quit OxideTunnel", true, None);
+    let separator_one = PredefinedMenuItem::separator();
+    let separator_two = PredefinedMenuItem::separator();
+    let menu = Menu::with_items(&[
+        &open_item,
+        &separator_one,
+        &start_item,
+        &stop_item,
+        &separator_two,
+        &quit_item,
+    ])
+    .expect("failed to build the tray menu");
+
+    let _tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(format!("OxideTunnel - {name}"))
+        .with_icon(build_tray_icon())
+        .with_menu_on_left_click(false)
+        .build()
+        .ok();
+
+    let api_host = probe_host.clone();
+    let api_port = port;
+
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        // Poll the tray/menu channels a few times per second; this keeps the
+        // event loop responsive to the taskbar button without extra threads.
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120));
+
+        while let Ok(menu_event) = MenuEvent::receiver().try_recv() {
+            match menu_event.id.0.as_str() {
+                "open" => show_window(&window),
+                "start" => {
+                    if let Err(error) = post_vpn(&api_host, api_port, true) {
+                        eprintln!("oxidetunnel-app: could not start the VPN: {error}");
+                    }
+                }
+                "stop" => {
+                    if let Err(error) = post_vpn(&api_host, api_port, false) {
+                        eprintln!("oxidetunnel-app: could not stop the VPN: {error}");
+                    }
+                }
+                "quit" => {
+                    stop_owned_engine(&mut child);
+                    *control_flow = ControlFlow::Exit;
+                }
+                _ => {}
+            }
+        }
+
+        while let Ok(tray_event) = TrayIconEvent::receiver().try_recv() {
+            match tray_event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => show_window(&window),
+                _ => {}
+            }
+        }
+
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
             ..
         } = event
         {
-            if let Some(child) = child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            *control_flow = ControlFlow::Exit;
+            // Hide to the tray instead of quitting, so the taskbar button stays.
+            let _ = window.set_visible(false);
         }
     });
+}
+
+fn show_window(window: &Window) {
+    let _ = window.set_minimized(false);
+    let _ = window.set_visible(true);
+    let _ = window.set_focus();
+}
+
+fn stop_owned_engine(child: &mut Option<Child>) {
+    if let Some(child) = child.as_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    *child = None;
+}
+
+// --- engine control from the tray (talks to the local dashboard API) --------
+
+fn post_vpn(host: &str, port: u16, enable: bool) -> Result<(), String> {
+    let path = if enable { "/api/vpn/on" } else { "/api/vpn/off" };
+    let response = http_request(host, port, "POST", path)?;
+    let status_line = response.lines().next().unwrap_or_default();
+    if status_line.contains(" 200 ") {
+        Ok(())
+    } else {
+        Err(status_line.to_string())
+    }
+}
+
+fn http_request(host: &str, port: u16, method: &str, path: &str) -> Result<String, String> {
+    let address = resolve_address(host, port)?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(800))
+        .map_err(|error| format!("cannot reach the local engine on {host}:{port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nX-OxideTunnel: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("cannot send the request: {error}"))?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&chunk[..read]);
+                if response.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+fn build_tray_icon() -> tray_icon::Icon {
+    // 32x32 RGBA: a light rounded square with a dark ring ("O"), transparent
+    // outside. Generated in code so the tray button needs no extra asset.
+    const SIZE: u32 = 32;
+    let s = SIZE as f32;
+    let radius = s * 0.22;
+    let center = (s - 1.0) / 2.0;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let fx = x as f32;
+            let fy = y as f32;
+            if !inside_rounded_square(fx, fy, s, 1.0, radius) {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let dx = fx - center;
+            let dy = fy - center;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let outer = s * 0.32;
+            let inner = s * 0.16;
+            if distance <= outer && distance >= inner {
+                rgba.extend_from_slice(&[10, 10, 10, 255]);
+            } else {
+                rgba.extend_from_slice(&[232, 232, 232, 255]);
+            }
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).expect("tray icon is valid")
+}
+
+fn inside_rounded_square(x: f32, y: f32, size: f32, inset: f32, radius: f32) -> bool {
+    let min = inset;
+    let max = size - inset;
+    if x < min || x > max || y < min || y > max {
+        return false;
+    }
+    let nearest_x = if x < min + radius {
+        min + radius
+    } else if x > max - radius {
+        max - radius
+    } else {
+        x
+    };
+    let nearest_y = if y < min + radius {
+        min + radius
+    } else if y > max - radius {
+        max - radius
+    } else {
+        y
+    };
+    let dx = x - nearest_x;
+    let dy = y - nearest_y;
+    dx * dx + dy * dy <= radius * radius
 }
 
 fn config_path() -> PathBuf {
@@ -196,11 +378,16 @@ fn split_ui_addr(ui_addr: &str) -> (String, u16) {
     }
 }
 
+fn resolve_address(host: &str, port: u16) -> Result<SocketAddr, String> {
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve {host}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("cannot resolve {host}"))
+}
+
 fn engine_ready(host: &str, port: u16) -> bool {
-    let Ok(mut addresses) = (host, port).to_socket_addrs() else {
-        return false;
-    };
-    let Some(address) = addresses.next() else {
+    let Ok(address) = resolve_address(host, port) else {
         return false;
     };
     TcpStream::connect_timeout(&address, Duration::from_millis(400)).is_ok()
@@ -279,6 +466,3 @@ fn error_html(message: &str) -> String {
 <body><div class="box"><h1>OxideTunnel could not start</h1><p>{escaped}</p></div></body></html>"#
     )
 }
-
-// Silences the unused warning when SocketAddr is only needed for type inference above.
-const _: fn() -> Option<SocketAddr> = || None;
