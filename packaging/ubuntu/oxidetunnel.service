@@ -1,0 +1,42 @@
+[Unit]
+Description=OxideTunnel - VPN-style exit proxy over OpenTunnel
+Documentation=https://github.com/anomalyco/opentunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=oxidetunnel
+Group=oxidetunnel
+
+# The OpenTunnel tunnel identity and certificate live under
+# $HOME/.local/share/opentunnel/<profile>. StateDirectory creates
+# /var/lib/oxidetunnel owned by oxidetunnel and makes it the only writable path.
+Environment=HOME=/var/lib/oxidetunnel
+Environment=OXIDETUNNEL_NO_OPEN=1
+StateDirectory=oxidetunnel
+StateDirectoryMode=0700
+
+# Password, route, dashboard address (see /etc/oxidetunnel/oxidetunnel.env.example).
+EnvironmentFile=/etc/oxidetunnel/oxidetunnel.env
+
+ExecStart=/usr/local/bin/oxidetunnel
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+# Sandboxing: no privileges needed beyond the state directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,859 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OxideTunnel</title>
+<style>
+  :root {
+    --bg: #0a0a0a;
+    --bg-2: #0e0e0e;
+    --panel: #111111;
+    --panel-2: #161616;
+    --inset: #0c0c0c;
+    --line: #232323;
+    --line-2: #303030;
+    --line-3: #404040;
+    --text: #e8e8e8;
+    --text-2: #a6a6a6;
+    --text-3: #747474;
+    --dim: #545454;
+    --green: #4ade80;
+    --green-soft: rgba(74, 222, 128, 0.10);
+    --amber: #fbbf24;
+    --red: #f87171;
+    --cyan: #7dd3fc;
+    --violet: #c4b5fd;
+    --mono: "IBM Plex Mono", "JetBrains Mono", "Cascadia Mono", "SF Mono", ui-monospace, Consolas, "Courier New", monospace;
+    --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    color: var(--text);
+    background-color: var(--bg);
+    background-image: radial-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+    background-size: 22px 22px;
+    font: 13px/1.55 var(--mono);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--text); color: var(--bg); }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: #2a2a2a; border: 2px solid var(--bg); border-radius: 0; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  .page { max-width: 1200px; margin: 0 auto; padding: 20px 22px 44px; }
+
+  /* hover-reactive text: .a is the resting label, .b appears on hover */
+  .swap { display: inline-grid; vertical-align: bottom; }
+  .swap > span { grid-area: 1 / 1; white-space: nowrap; transition: opacity 0.16s ease, transform 0.18s var(--ease); }
+  .swap > .b { opacity: 0; transform: translateY(4px); }
+  .swap:hover > .a, .hov:hover .swap > .a { opacity: 0; transform: translateY(-4px); }
+  .swap:hover > .b, .hov:hover .swap > .b { opacity: 1; transform: translateY(0); }
+
+  /* ---------- top bar ---------- */
+  .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 14px; }
+  .brand { display: flex; align-items: baseline; gap: 9px; min-width: 0; flex-wrap: wrap; }
+  .mark {
+    display: inline-grid; place-items: center; width: 22px; height: 22px; align-self: center;
+    background: var(--text); color: var(--bg); font-weight: 700; font-size: 14px; border-radius: 2px; line-height: 1;
+  }
+  .name { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
+  .slash { color: var(--dim); }
+  .host { color: var(--text-2); }
+  .ver { color: var(--text-3); font-size: 12px; }
+  .statusline { margin-left: auto; display: flex; gap: 16px; align-items: center; font-size: 12px; }
+  .status { color: var(--text-3); white-space: nowrap; }
+  .status.ok { color: var(--green); }
+  .status.warn { color: var(--amber); }
+  .status.bad { color: var(--red); }
+  .status.off { color: var(--text-3); }
+
+  /* ---------- index strip (manpage table of contents) ---------- */
+  .index { display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap; padding: 9px 0 12px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-bottom: 18px; font-size: 12px; }
+  .index-label { color: var(--dim); margin-right: 2px; }
+  .index a { color: var(--text-3); text-decoration: none; transition: color 0.15s; }
+  .index a:hover { color: var(--text); }
+
+  /* ---------- blocks (cards) ---------- */
+  .block { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; min-width: 0; }
+  .block-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 14px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--text-3);
+  }
+  .block-bar .ttl { color: var(--text-2); }
+  .block-bar .idx { color: var(--dim); margin-right: 6px; }
+  .bar-right { display: inline-flex; align-items: center; gap: 10px; color: var(--text-3); }
+  .bar-right b { color: var(--text-2); font-weight: 500; }
+  .block-body { padding: 16px 14px 14px; }
+
+  /* ---------- hero / connection ---------- */
+  .hero { margin-bottom: 14px; transition: border-color 0.2s; }
+  .hero.on { border-color: #1f4a32; }
+  .hero.on .block-bar { border-bottom-color: #1a3a28; }
+  .hero-body { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr); gap: 22px; padding: 20px 16px 18px; }
+  @media (max-width: 900px) { .hero-body { grid-template-columns: 1fr; } }
+  .prompt { font-size: 30px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.2; color: var(--text-2); transition: color 0.2s; }
+  .hero.on .prompt { color: var(--green); }
+  .hero.busy .prompt { color: var(--amber); }
+  .hero.bad .prompt { color: var(--red); }
+  .chev { color: var(--dim); font-weight: 400; margin-right: 6px; }
+  .desc { color: var(--text-2); margin-top: 7px; min-height: 20px; }
+  .micro { color: var(--dim); font-size: 11.5px; margin-top: 10px; }
+
+  .power {
+    margin-top: 18px; font: inherit; font-size: 13px; font-weight: 600; letter-spacing: 0.02em;
+    color: var(--text-2); background: var(--panel-2); border: 1px solid var(--line-3); border-radius: 2px;
+    padding: 11px 18px; cursor: pointer; transition: background 0.15s, color 0.15s, border-color 0.15s;
+    min-width: 168px;
+  }
+  .power.on { color: var(--green); border-color: #2a5a3d; background: var(--green-soft); }
+  .power:hover { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .power:disabled { opacity: 0.6; cursor: default; }
+
+  .hero-side { display: flex; flex-direction: column; justify-content: center; gap: 12px; min-width: 0; }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .stat { background: var(--inset); border: 1px solid var(--line); border-radius: 2px; padding: 10px 12px; min-width: 0; cursor: default; transition: border-color 0.15s, background 0.15s; }
+  .stat:hover { border-color: var(--line-3); background: var(--bg-2); }
+  .stat b { display: block; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; line-height: 1.25; }
+  .stat .cap { display: block; font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.07em; margin-top: 2px; min-height: 16px; }
+  .urlrow { display: flex; align-items: center; gap: 9px; background: var(--inset); border: 1px solid var(--line); border-radius: 2px; padding: 8px 9px 8px 12px; min-width: 0; }
+  .urlrow .k { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; flex: none; }
+  .urlrow .v { flex: 1; min-width: 0; color: var(--text-2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .banner { display: none; margin: 0 0 14px; padding: 9px 13px; border: 1px solid #5b2626; border-radius: 2px; background: #1a0f0f; color: #fca5a5; font-size: 12.5px; }
+  .banner.show { display: block; }
+
+  /* ---------- layout ---------- */
+  .grid { display: grid; grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr); gap: 14px; align-items: start; }
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .col .block { scroll-margin-top: 12px; }
+
+  /* ---------- buttons / tags ---------- */
+  button { font-family: inherit; }
+  .tbtn {
+    font: inherit; font-size: 12px; font-weight: 500; color: var(--text-2); cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 2px;
+    padding: 5px 10px; transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .tbtn:hover { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .tbtn:active { transform: translateY(1px); }
+  .tbtn:disabled { opacity: 0.45; cursor: default; }
+  .tbtn:disabled:hover { background: var(--panel-2); color: var(--text-2); border-color: var(--line-2); }
+  .tbtn.primary { color: var(--green); border-color: #2a5a3d; background: var(--green-soft); }
+  .tbtn.primary:hover { background: var(--green); color: var(--bg); border-color: var(--green); }
+  .tbtn.danger { color: #fca5a5; border-color: #4a2525; background: transparent; }
+  .tbtn.danger:hover { background: var(--red); color: var(--bg); border-color: var(--red); }
+
+  .tag { display: inline-block; font-size: 11px; color: var(--text-3); border: 1px solid var(--line-2); border-radius: 2px; padding: 1px 6px; white-space: nowrap; }
+  .tag.on { color: var(--green); border-color: #2a5a3d; background: var(--green-soft); }
+  .tag.mac { color: var(--text-3); border-color: var(--line); }
+
+  /* ---------- phone setup ---------- */
+  .locked { border: 1px dashed var(--line-2); border-radius: 2px; padding: 26px 18px 24px; text-align: center; background: var(--inset); }
+  .locked-line { color: var(--text-2); font-weight: 600; font-size: 13px; }
+  .locked p { color: var(--text-3); max-width: 390px; margin: 8px auto 16px; font-size: 12.5px; }
+  .qr-wrap { display: grid; place-items: center; gap: 12px; }
+  .qr-box { background: #ffffff; padding: 10px; border-radius: 2px; display: grid; place-items: center; width: 236px; }
+  .qr-box img { display: block; width: 216px; height: 216px; }
+  .setup-url { display: flex; align-items: center; gap: 8px; width: 100%; background: var(--inset); border: 1px solid var(--line); border-radius: 2px; padding: 7px 8px 7px 11px; }
+  .setup-url .v { flex: 1; min-width: 0; color: var(--text-2); font-size: 12px; word-break: break-all; }
+  .setup-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 11px; color: var(--text-3); font-size: 12px; }
+  .note { color: var(--text-3); font-size: 12px; margin-top: 11px; line-height: 1.55; }
+  .note b { color: var(--text-2); font-weight: 500; }
+
+  /* ---------- traffic ---------- */
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+  @media (max-width: 620px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .tile { background: var(--inset); border: 1px solid var(--line); border-radius: 2px; padding: 9px 11px; min-width: 0; cursor: default; transition: border-color 0.15s, background 0.15s; }
+  .tile:hover { border-color: var(--line-3); background: var(--bg-2); }
+  .tile b { display: block; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; letter-spacing: -0.01em; }
+  .tile .cap { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-3); margin-top: 2px; min-height: 16px; }
+  .chart-head { display: flex; align-items: center; gap: 16px; margin: 10px 0 6px; font-size: 11.5px; color: var(--text-3); }
+  .legend { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .sw { width: 8px; height: 8px; display: inline-block; flex: none; border-radius: 1px; }
+  .sw.down { background: var(--green); }
+  .sw.up { background: var(--amber); }
+  .sw.conns { background: var(--cyan); }
+  .sw.devs { background: var(--violet); }
+  .chart-max { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  canvas.graph { width: 100%; display: block; border-radius: 2px; background: var(--inset); border: 1px solid var(--line); }
+
+  /* ---------- key / rows / lists ---------- */
+  .row { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .k-label { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; width: 58px; flex: none; }
+  .val { flex: 1; min-width: 0; color: var(--text-2); font-size: 12.5px; }
+  .val.key { color: var(--text); letter-spacing: 0.02em; }
+
+  .list { list-style: none; margin: 0; padding: 0; }
+  .list li { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; padding: 7px 6px; margin: 0 -6px; border-bottom: 1px solid var(--line); font-size: 12.5px; min-width: 0; border-radius: 2px; transition: background 0.12s; }
+  .list li:last-child { border-bottom: 0; }
+  .list li.hov { cursor: pointer; }
+  .list li.hov:hover { background: var(--panel-2); }
+  .list .id { color: var(--text); font-weight: 500; }
+  .list .meta { margin-left: auto; color: var(--text-3); font-size: 11.5px; }
+  .empty { color: var(--text-3); font-size: 12.5px; padding: 6px 0; }
+  #lanDevices { max-height: 290px; overflow-y: auto; padding-right: 4px; }
+
+  .activity { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
+  .activity li { display: flex; gap: 10px; align-items: baseline; padding: 6px 6px; margin: 0 -6px; border-bottom: 1px solid var(--line); font-size: 12px; border-radius: 2px; transition: background 0.12s; }
+  .activity li:hover { background: var(--panel-2); }
+  .activity li:last-child { border-bottom: 0; }
+  .activity .ts { color: var(--text-3); font-size: 11px; flex: none; width: 74px; font-variant-numeric: tabular-nums; }
+  .activity .ts .b { color: var(--text-2); }
+  .activity .txt { min-width: 0; word-break: break-word; color: var(--text-2); }
+
+  footer { margin-top: 22px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11.5px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(16px);
+    background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 2px;
+    font-size: 12px; font-weight: 600; opacity: 0; pointer-events: none;
+    transition: opacity 0.16s ease, transform 0.18s var(--ease); z-index: 10;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <span class="mark">O</span>
+      <span class="name">OxideTunnel</span>
+      <span class="slash">/</span>
+      <span class="host" id="nameVal">this PC</span>
+      <span class="ver">exit proxy over opentunnel</span>
+    </div>
+    <div class="statusline">
+      <span id="connPill" class="status off"><span id="connText">[ ] loading</span></span>
+      <span id="uiPill" class="status off"><span id="uiText">[ ] dashboard</span></span>
+    </div>
+  </header>
+
+  <nav class="index" aria-label="Sections">
+    <span class="index-label">index:</span>
+    <a href="#sec-connection"><span class="swap"><span class="a">[1] connection</span><span class="b">[1] ▸ connection</span></span></a>
+    <a href="#sec-setup"><span class="swap"><span class="a">[2] setup</span><span class="b">[2] ▸ setup</span></span></a>
+    <a href="#sec-traffic"><span class="swap"><span class="a">[3] traffic</span><span class="b">[3] ▸ traffic</span></span></a>
+    <a href="#sec-key"><span class="swap"><span class="a">[4] access key</span><span class="b">[4] ▸ access key</span></span></a>
+    <a href="#sec-devices"><span class="swap"><span class="a">[5] devices</span><span class="b">[5] ▸ devices</span></span></a>
+    <a href="#sec-lan"><span class="swap"><span class="a">[6] home net</span><span class="b">[6] ▸ home net</span></span></a>
+    <a href="#sec-activity"><span class="swap"><span class="a">[7] activity</span><span class="b">[7] ▸ activity</span></span></a>
+  </nav>
+
+  <section id="sec-connection" class="block hero off">
+    <div class="block-bar hov">
+      <span><span class="idx">[1]</span><span class="ttl">connection</span></span>
+      <span class="bar-right">
+        <span>route <b id="barRoute">vpn</b></span>
+        <span class="swap"><span class="a">exit <b id="barExit">127.0.0.1:1080</b></span><span class="b">toggle below, or press space</span></span>
+      </span>
+    </div>
+    <div class="hero-body">
+      <div class="hero-main">
+        <div class="prompt"><span class="chev">❯</span><span id="heroState">loading…</span></div>
+        <div class="desc" id="heroDesc">checking vpn state…</div>
+        <button id="powerBtn" class="power" type="button" title="Turn the VPN on or off">
+          <span class="swap"><span class="a" id="powerA">[ ... ]</span><span class="b" id="powerB">[ ... ]</span></span>
+        </button>
+        <div class="micro">switching off unclaims the tunnel route and cuts active phone connections</div>
+      </div>
+      <div class="hero-side">
+        <div class="stats">
+          <div class="stat hov"><b id="heroDevices">0</b><span class="cap swap"><span class="a">active devices</span><span class="b">unique visitor ips</span></span></div>
+          <div class="stat hov"><b id="heroConns">0</b><span class="cap swap"><span class="a">active connections</span><span class="b">relayed tcp streams</span></span></div>
+          <div class="stat hov"><b id="heroUptime">—</b><span class="cap swap"><span class="a">engine uptime</span><span class="b">since process start</span></span></div>
+        </div>
+        <div class="urlrow">
+          <span class="k">url</span>
+          <span class="v" id="publicUrl">—</span>
+          <button id="copyPublic" class="tbtn" type="button"><span class="swap"><span class="a">copy</span><span class="b">copy url</span></span></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="errorBanner" class="banner"></div>
+
+  <div class="grid">
+    <div class="col">
+      <section id="sec-setup" class="block">
+        <div class="block-bar hov">
+          <span><span class="idx">[2]</span><span class="ttl">phone setup</span></span>
+          <span class="bar-right">
+            <span class="swap"><span class="a"><span class="tag" id="setupBadge">hidden</span></span><span class="b">kept off-screen until revealed</span></span>
+          </span>
+        </div>
+        <div class="block-body">
+          <div id="setupHidden" class="locked">
+            <div class="locked-line">[ qr hidden ]</div>
+            <p>the qr code and setup link contain the access key — anyone who sees them can connect. reveal them only while scanning with sing-box for android.</p>
+            <button id="revealSetup" class="tbtn primary" type="button"><span class="swap"><span class="a">reveal qr &amp; link</span><span class="b">show secret for 60 s →</span></span></button>
+          </div>
+
+          <div id="setupVisible" style="display:none" class="qr-wrap">
+            <div class="qr-box"><img id="qr" alt="QR code for sing-box import"></div>
+            <div class="setup-url">
+              <span class="v" id="setupUrl">—</span>
+              <button id="copySetup" class="tbtn" type="button"><span class="swap"><span class="a">copy</span><span class="b">copy link</span></span></button>
+            </div>
+            <div class="note">in <b>sing-box for android</b>: dashboard → profiles → <b>+</b> → <b>scan qr code</b>, then start the vpn. or add a remote profile with the link above.</div>
+            <div class="setup-foot">
+              <span id="autoHideNote">auto-hides in 60 s</span>
+              <button id="hideSetup" class="tbtn" type="button"><span class="swap"><span class="a">hide now</span><span class="b">keep it hidden</span></span></button>
+            </div>
+          </div>
+
+          <div id="setupInactive" style="display:none" class="note"></div>
+        </div>
+      </section>
+
+      <section id="sec-traffic" class="block">
+        <div class="block-bar hov">
+          <span><span class="idx">[3]</span><span class="ttl">traffic</span></span>
+          <span class="bar-right">
+            <span class="swap"><span class="a">last 60 s</span><span class="b">1 sample / second · bytes relayed through the vpn</span></span>
+          </span>
+        </div>
+        <div class="block-body">
+          <div class="tiles">
+            <div class="tile hov"><b id="rateDown">—</b><span class="cap swap"><span class="a">down now</span><span class="b">current rx rate</span></span></div>
+            <div class="tile hov"><b id="rateUp">—</b><span class="cap swap"><span class="a">up now</span><span class="b">current tx rate</span></span></div>
+            <div class="tile hov"><b id="totalDown">—</b><span class="cap swap"><span class="a">downloaded</span><span class="b">since engine start</span></span></div>
+            <div class="tile hov"><b id="totalUp">—</b><span class="cap swap"><span class="a">uploaded</span><span class="b">since engine start</span></span></div>
+          </div>
+          <div class="chart-head">
+            <span class="legend"><i class="sw down"></i>download</span>
+            <span class="legend"><i class="sw up"></i>upload</span>
+            <span class="chart-max" id="rateMax"></span>
+          </div>
+          <canvas id="rateChart" class="graph" height="120"></canvas>
+          <div class="chart-head">
+            <span class="legend"><i class="sw conns"></i>active connections</span>
+            <span class="legend"><i class="sw devs"></i>active devices</span>
+            <span class="chart-max" id="connMax"></span>
+          </div>
+          <canvas id="connChart" class="graph" height="110"></canvas>
+          <div class="note"><span id="totalConns">0</span> connections in total since OxideTunnel started.</div>
+        </div>
+      </section>
+    </div>
+
+    <div class="col">
+      <section id="sec-key" class="block">
+        <div class="block-bar hov">
+          <span><span class="idx">[4]</span><span class="ttl">access key</span></span>
+          <span class="bar-right">
+            <span class="swap"><span class="a">shared secret</span><span class="b">rotate = new key, served profile re-rendered</span></span>
+          </span>
+        </div>
+        <div class="block-body">
+          <div class="row">
+            <span class="k-label">key</span>
+            <span class="val key" id="accessKeyVal">••••••••••••••••</span>
+            <button id="toggleKey" class="tbtn" type="button"><span class="swap"><span class="a">show</span><span class="b">reveal key</span></span></button>
+            <button id="copyKey" class="tbtn" type="button"><span class="swap"><span class="a">copy</span><span class="b">copy key</span></span></button>
+            <button id="rotateKey" class="tbtn danger" type="button"><span class="swap"><span class="a">rotate</span><span class="b">generate new key</span></span></button>
+          </div>
+          <div class="note">shared between the phone profile and this pc. rotating changes the profile served at the setup link — refresh or re-import it on the phone. existing connections keep running until they close.</div>
+          <div id="rotateBanner" class="banner" style="margin:12px 0 0"></div>
+        </div>
+      </section>
+
+      <section id="sec-devices" class="block">
+        <div class="block-bar hov">
+          <span><span class="idx">[5]</span><span class="ttl">devices on the vpn</span></span>
+          <span class="bar-right">
+            <span class="swap"><span class="a"><span class="tag" id="deviceCountBadge">0 active</span></span><span class="b">counted by visitor ip · click a row to copy it</span></span>
+          </span>
+        </div>
+        <div class="block-body">
+          <ul class="list" id="devices"><li class="empty">no devices seen yet.</li></ul>
+          <div class="note">identified by the visitor's public ip as seen by the relay — two phones behind the same nat or carrier ip look like one device.</div>
+        </div>
+      </section>
+
+      <section id="sec-lan" class="block">
+        <div class="block-bar hov">
+          <span><span class="idx">[6]</span><span class="ttl">home network</span></span>
+          <span class="bar-right">
+            <span class="swap"><span class="a">arp / neighbor cache</span><span class="b">read-only · no packets sent · click a row to copy its ip</span></span>
+          </span>
+        </div>
+        <div class="block-body">
+          <ul class="list" id="lanDevices"><li class="empty">press refresh to read this computer's neighbor table.</li></ul>
+          <div class="row" style="margin-top:10px">
+            <span class="note" style="margin:0;flex:1">devices this computer recently talked to on the local network. reach them at these ips from the phone while the vpn is on.</span>
+            <button id="refreshLan" class="tbtn" type="button"><span class="swap"><span class="a">refresh</span><span class="b">re-read table</span></span></button>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-activity" class="block">
+        <div class="block-bar hov">
+          <span><span class="idx">[7]</span><span class="ttl">activity</span></span>
+          <span class="bar-right">
+            <span class="swap"><span class="a">last 200 events</span><span class="b">hover a row: time → kind</span></span>
+          </span>
+        </div>
+        <div class="block-body">
+          <ul class="activity" id="activity"><li class="empty">no traffic yet.</li></ul>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <footer>
+    <span>local dashboard · loopback or login-protected · refreshes every 1.5 s</span>
+    <span id="footHint">hover things — labels react</span>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let state = null;
+  let showKey = false;
+  let setupRevealed = false;
+  let setupHideAt = 0;
+  let setupTick = 0;
+  let busy = false;
+  let lastActivitySignature = '';
+  let toastTimer = 0;
+
+  function toast(message) {
+    const el = $('toast');
+    el.textContent = message;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
+  }
+
+  function setSwap(id, a, b) {
+    const el = $(id);
+    if (!el) return;
+    const first = el.querySelector('.a');
+    const second = el.querySelector('.b');
+    if (first) first.textContent = a;
+    if (second) second.textContent = b;
+  }
+
+  function formatBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return Math.round(n) + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let value = n / 1024, i = 0;
+    while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+    return (value >= 100 ? value.toFixed(0) : value.toFixed(1)) + ' ' + units[i];
+  }
+  function formatRate(bytesPerSecond) { return formatBytes(bytesPerSecond) + '/s'; }
+
+  function formatUptime(totalSeconds) {
+    const s = Math.max(0, Math.floor(totalSeconds));
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (d > 0) return d + 'd ' + h + 'h';
+    if (h > 0) return h + 'h ' + m + 'm';
+    if (m > 0) return m + 'm ' + sec + 's';
+    return sec + 's';
+  }
+
+  function connectionInfo() {
+    if (!state) return { cls: 'off', status: '[ ] loading', hero: 'loading…', desc: 'checking vpn state…' };
+    if (!state.enabled) return { cls: 'off', status: '[ ] vpn off', hero: 'off', desc: 'nothing from your phone can reach this computer while the vpn is off.' };
+    switch (state.bridge) {
+      case 'connected': return { cls: 'ok', status: '[+] connected', hero: 'connected', desc: 'your phone\u2019s traffic exits through this computer.' };
+      case 'connecting': return { cls: 'warn', status: '[~] connecting…', hero: 'connecting…', desc: 'claiming the tunnel route and attaching to the relay.' };
+      case 'reconnecting': return { cls: 'warn', status: '[~] reconnecting…', hero: 'reconnecting…', desc: 'the relay connection dropped; OxideTunnel is reconnecting automatically.' };
+      case 'stopped': return { cls: 'bad', status: '[x] stopped', hero: 'stopped', desc: state.last_error || 'the tunnel stopped unexpectedly.' };
+      case 'local-only': return { cls: 'warn', status: '[~] local only', hero: 'local only', desc: 'running without opentunnel (--local-only).' };
+      default: return { cls: 'warn', status: '[~] ' + (state.bridge || 'unknown'), hero: state.bridge || 'unknown', desc: '' };
+    }
+  }
+
+  function drawGraph(canvas, history, series, options) {
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(260, canvas.clientWidth || 520);
+    const height = options.height || 120;
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+    canvas.style.height = height + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const padL = 8, padR = 8, padT = 12, padB = 18;
+    const plotW = width - padL - padR, plotH = height - padT - padB;
+    const slots = 60;
+    let peak = 0;
+    for (const s of series) for (const p of history) peak = Math.max(peak, Number(p[s.key]) || 0);
+    const scale = Math.max(peak, options.minMax || 1);
+
+    ctx.font = '10px ui-monospace, "Cascadia Mono", Consolas, monospace';
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 2; g++) {
+      const y = Math.round(padT + plotH - (plotH * g) / 2) + 0.5;
+      ctx.strokeStyle = '#1d1d1d';
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+      ctx.fillStyle = '#6e6e6e';
+      ctx.fillText(options.format((scale * g) / 2), padL + 4, Math.max(10, y - 3));
+    }
+    ctx.fillStyle = '#6e6e6e';
+    ctx.fillText('-60s', padL + 4, height - 5);
+    const nowLabel = 'now';
+    ctx.fillText(nowLabel, padL + plotW - ctx.measureText(nowLabel).width - 4, height - 5);
+
+    if (history.length === 0) return 0;
+    const xFor = (i) => padL + (plotW * (slots - history.length + i)) / (slots - 1);
+    const yFor = (v) => padT + plotH - (plotH * Math.min(v, scale)) / scale;
+
+    for (const s of series) {
+      const points = history.map((p, i) => [xFor(i), yFor(Number(p[s.key]) || 0)]);
+      if (s.fill) {
+        ctx.beginPath();
+        ctx.moveTo(points[0][0], padT + plotH);
+        for (const [x, y] of points) ctx.lineTo(x, y);
+        ctx.lineTo(points[points.length - 1][0], padT + plotH);
+        ctx.closePath();
+        ctx.fillStyle = s.fill;
+        ctx.fill();
+      }
+      ctx.beginPath();
+      points.forEach(([x, y], i) => { if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+      if (points.length === 1) ctx.lineTo(points[0][0] + 0.1, points[0][1]);
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 1.6;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+    return peak;
+  }
+
+  async function copyText(text, label) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label + ' copied');
+    } catch (e) {
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      try { document.execCommand('copy'); toast(label + ' copied'); }
+      catch (err) { toast('could not copy'); }
+      document.body.removeChild(area);
+    }
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function swapSpan(a, b, className) {
+    const wrap = el('span', 'swap' + (className ? ' ' + className : ''));
+    wrap.appendChild(el('span', 'a', a));
+    wrap.appendChild(el('span', 'b', b));
+    return wrap;
+  }
+
+  function hideSetup() {
+    setupRevealed = false;
+    clearInterval(setupTick);
+    setupTick = 0;
+    $('qr').removeAttribute('src');
+    render();
+  }
+
+  function revealSetup() {
+    if (!state || !state.setup_url || !state.enabled) return;
+    setupRevealed = true;
+    setupHideAt = Date.now() + 60000;
+    $('qr').src = '/api/qr.svg?t=' + Date.now();
+    $('autoHideNote').textContent = 'auto-hides in 60 s';
+    clearInterval(setupTick);
+    setupTick = setInterval(() => {
+      const left = Math.max(0, Math.ceil((setupHideAt - Date.now()) / 1000));
+      $('autoHideNote').textContent = 'auto-hides in ' + left + ' s';
+      if (left <= 0) hideSetup();
+    }, 500);
+    render();
+  }
+
+  async function refreshLan() {
+    const list = $('lanDevices');
+    const button = $('refreshLan');
+    button.disabled = true;
+    try {
+      const res = await fetch('/api/lan', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      list.textContent = '';
+      const devices = data.devices || [];
+      if (devices.length === 0) {
+        list.appendChild(el('li', 'empty', 'no neighbors in the arp cache. talk to a lan device from this computer once, then refresh.'));
+      } else {
+        for (const device of devices) {
+          const li = el('li', 'hov');
+          li.title = 'Click to copy ' + device.ip;
+          li.appendChild(el('span', 'id', device.ip));
+          li.appendChild(el('span', 'tag' + (device.state === 'reachable' || device.state === 'dynamic' ? ' on' : ''), device.state || 'neighbor'));
+          li.appendChild(el('span', 'tag mac', device.mac));
+          const meta = swapSpan(device.interface || '—', 'click to copy ip', 'meta');
+          li.appendChild(meta);
+          li.addEventListener('click', () => copyText(device.ip, 'IP'));
+          list.appendChild(li);
+        }
+      }
+    } catch (e) {
+      list.textContent = '';
+      list.appendChild(el('li', 'empty', 'could not read the neighbor table.'));
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function render() {
+    if (!state) return;
+    const info = connectionInfo();
+
+    // top status line + hero
+    $('connPill').className = 'status ' + info.cls;
+    $('connText').textContent = info.status;
+    $('sec-connection').className = 'block hero ' + (info.cls === 'ok' ? 'on' : info.cls);
+    $('heroState').textContent = info.hero;
+    $('heroDesc').textContent = info.desc;
+    $('barRoute').textContent = state.route || 'vpn';
+    $('barExit').textContent = state.listen || '—';
+
+    const power = $('powerBtn');
+    power.className = 'power' + (state.enabled ? ' on' : '');
+    power.disabled = busy;
+    if (busy) setSwap('powerBtn', '[ … working ]', '[ … working ]');
+    else if (state.enabled) setSwap('powerBtn', '[ ● on ]', '[ ○ turn off ]');
+    else setSwap('powerBtn', '[ ○ off ]', '[ ● turn on ]');
+
+    const banner = $('errorBanner');
+    if (state.enabled && state.last_error && state.bridge !== 'connected') {
+      banner.textContent = 'last error: ' + state.last_error;
+      banner.classList.add('show');
+    } else {
+      banner.classList.remove('show');
+    }
+
+    $('nameVal').textContent = state.name || 'this PC';
+    $('heroDevices').textContent = state.active_devices || 0;
+    $('heroConns').textContent = state.active_connections || 0;
+    $('heroUptime').textContent = formatUptime(state.uptime_secs);
+    $('publicUrl').textContent = state.public_url || '—';
+    $('publicUrl').title = state.public_url || '';
+
+    // phone setup: hidden unless explicitly revealed, and never while the vpn is off
+    if (setupRevealed && (!state.setup_url || !state.enabled)) {
+      setupRevealed = false;
+      clearInterval(setupTick);
+      setupTick = 0;
+      $('qr').removeAttribute('src');
+    }
+    const hasSetup = !!state.setup_url;
+    const showQr = hasSetup && setupRevealed && state.enabled;
+    $('setupHidden').style.display = hasSetup && !showQr ? '' : 'none';
+    $('setupVisible').style.display = showQr ? 'block' : 'none';
+    $('setupInactive').style.display = hasSetup ? 'none' : '';
+    if (!hasSetup) $('setupInactive').textContent = state.no_setup_reason || 'the phone setup link is not active in this run.';
+    const badge = $('setupBadge');
+    badge.textContent = !hasSetup ? 'unavailable' : (showQr ? 'revealed' : 'hidden');
+    badge.className = 'tag' + (showQr ? ' on' : '');
+    if (showQr) {
+      $('setupUrl').textContent = state.setup_url;
+      $('setupUrl').title = state.setup_url;
+    }
+
+    // traffic
+    const traffic = state.traffic || {};
+    $('rateDown').textContent = formatRate(traffic.down_bps || 0);
+    $('rateUp').textContent = formatRate(traffic.up_bps || 0);
+    $('totalDown').textContent = formatBytes(traffic.bytes_down || 0);
+    $('totalUp').textContent = formatBytes(traffic.bytes_up || 0);
+    $('totalConns').textContent = traffic.total_connections || 0;
+    const history = state.history || [];
+    const ratePeak = drawGraph($('rateChart'), history, [
+      { key: 'down', color: '#4ade80', fill: 'rgba(74, 222, 128, 0.10)' },
+      { key: 'up', color: '#fbbf24', fill: 'rgba(251, 191, 36, 0.07)' },
+    ], { height: 120, format: formatBytes, minMax: 1024 });
+    $('rateMax').textContent = 'peak ' + formatRate(ratePeak);
+    const connPeak = drawGraph($('connChart'), history, [
+      { key: 'conns', color: '#7dd3fc' },
+      { key: 'devices', color: '#c4b5fd' },
+    ], { height: 110, format: (v) => String(Math.round(v)), minMax: 4 });
+    $('connMax').textContent = 'peak ' + Math.round(connPeak);
+
+    // devices on the vpn
+    const devicesList = $('devices');
+    devicesList.textContent = '';
+    const devices = state.devices || [];
+    const countBadge = $('deviceCountBadge');
+    countBadge.textContent = (state.active_devices || 0) + ' active';
+    countBadge.className = 'tag' + ((state.active_devices || 0) > 0 ? ' on' : '');
+    if (devices.length === 0) {
+      devicesList.appendChild(el('li', 'empty', 'no devices seen yet.'));
+    } else {
+      for (const device of devices) {
+        const li = el('li', 'hov');
+        li.title = 'Click to copy ' + device.device;
+        li.appendChild(el('span', 'id', device.device));
+        li.appendChild(el('span', 'tag' + (device.active > 0 ? ' on' : ''), device.active + ' active'));
+        li.appendChild(el('span', 'tag', device.total + ' total'));
+        const meta = swapSpan('last seen ' + new Date(device.last_seen * 1000).toLocaleTimeString(), 'click to copy ip', 'meta');
+        li.appendChild(meta);
+        li.addEventListener('click', () => copyText(device.device, 'IP'));
+        devicesList.appendChild(li);
+      }
+    }
+
+    // access key
+    const keyEl = $('accessKeyVal');
+    const key = state.access_key;
+    if (!key) {
+      keyEl.textContent = 'not available (hash only)';
+      $('toggleKey').disabled = true;
+      $('copyKey').disabled = true;
+      $('rotateKey').disabled = true;
+    } else {
+      keyEl.textContent = showKey ? key : '•'.repeat(Math.min(key.length, 32));
+      $('toggleKey').disabled = false;
+      $('copyKey').disabled = false;
+      $('rotateKey').disabled = busy;
+      if (showKey) setSwap('toggleKey', 'hide', 'mask key');
+      else setSwap('toggleKey', 'show', 'reveal key');
+    }
+
+    // activity
+    const signature = JSON.stringify(state.activity || []);
+    if (signature !== lastActivitySignature) {
+      lastActivitySignature = signature;
+      const list = $('activity');
+      list.textContent = '';
+      const entries = (state.activity || []).slice().reverse().slice(0, 80);
+      if (entries.length === 0) {
+        list.appendChild(el('li', 'empty', 'no traffic yet.'));
+      } else {
+        for (const entry of entries) {
+          const li = el('li', 'hov');
+          const ts = swapSpan(new Date(entry.ts * 1000).toLocaleTimeString(), '[' + (entry.kind || 'info') + ']', 'ts');
+          li.appendChild(ts);
+          li.appendChild(el('span', 'txt', entry.text));
+          list.appendChild(li);
+        }
+      }
+    }
+  }
+
+  async function refresh() {
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      state = await res.json();
+      $('uiPill').className = 'status ok';
+      $('uiText').textContent = '[ok] live';
+      render();
+    } catch (e) {
+      $('uiPill').className = 'status bad';
+      $('uiText').textContent = '[x] dashboard offline';
+    }
+  }
+
+  async function toggleVpn() {
+    if (!state || busy) return;
+    const target = !state.enabled;
+    busy = true;
+    render();
+    try {
+      const res = await fetch(target ? '/api/vpn/on' : '/api/vpn/off', {
+        method: 'POST', headers: { 'X-OxideTunnel': '1' }, cache: 'no-store',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast('could not switch the vpn: ' + (data && data.error ? data.error : 'HTTP ' + res.status));
+      } else {
+        state = data;
+        if (!target) {
+          showKey = false;
+          setupRevealed = false;
+          clearInterval(setupTick);
+          setupTick = 0;
+          $('qr').removeAttribute('src');
+        }
+        toast(target ? 'vpn turned on' : 'vpn turned off');
+      }
+    } catch (e) {
+      toast('could not switch the vpn');
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function rotateKey() {
+    if (!confirm('generate a new access key?\n\nthe phone profile will need a refresh or re-scan before new connections can use it.')) return;
+    busy = true;
+    render();
+    try {
+      const res = await fetch('/api/rotate-password', {
+        method: 'POST', headers: { 'X-OxideTunnel': '1' }, cache: 'no-store',
+      });
+      const data = await res.json();
+      const banner = $('rotateBanner');
+      if (!res.ok) {
+        banner.textContent = 'could not rotate: ' + (data && data.error ? data.error : 'HTTP ' + res.status);
+        banner.classList.add('show');
+        toast('key rotation failed');
+      } else {
+        state = data;
+        showKey = true;
+        render();
+        banner.textContent = 'access key rotated. refresh or re-import the profile on the phone so it uses the new key.';
+        banner.classList.add('show');
+        toast('new access key generated');
+      }
+    } catch (e) {
+      toast('key rotation failed');
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  $('powerBtn').addEventListener('click', toggleVpn);
+  $('revealSetup').addEventListener('click', revealSetup);
+  $('hideSetup').addEventListener('click', hideSetup);
+  $('copySetup').addEventListener('click', () => copyText(state && state.setup_url, 'setup link'));
+  $('copyPublic').addEventListener('click', () => copyText(state && state.public_url, 'public url'));
+  $('copyKey').addEventListener('click', () => copyText(state && state.access_key, 'access key'));
+  $('toggleKey').addEventListener('click', () => { showKey = !showKey; render(); });
+  $('rotateKey').addEventListener('click', rotateKey);
+  $('refreshLan').addEventListener('click', refreshLan);
+
+  document.addEventListener('keydown', (event) => {
+    if (event.code !== 'Space' || event.repeat) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'TEXTAREA') return;
+    event.preventDefault();
+    toggleVpn();
+  });
+
+  refresh();
+  refreshLan();
+  setInterval(refresh, 1500);
+  setInterval(refreshLan, 30000);
+})();
+</script>
+</body>
+</html>

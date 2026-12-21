@@ -1,0 +1,75 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true
+    }
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "dns-bootstrap",
+        "type": "local"
+      },
+      {
+        "tag": "dns-via-pc",
+        "type": "tcp",
+        "server": "1.1.1.1",
+        "detour": "proxy"
+      }
+    ],
+    "final": "dns-via-pc",
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "address": ["172.19.0.1/30", "fd00::1/126"],
+      "mtu": 1400,
+      "auto_route": true,
+      "strict_route": true,
+      "stack": "mixed"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "trojan",
+      "tag": "proxy",
+      "server": "__TUNNEL_HOST__",
+      "server_port": 443,
+      "password": "__ACCESS_KEY__",
+      "network": "tcp",
+      "domain_resolver": "dns-bootstrap",
+      "tls": {
+        "enabled": true,
+        "server_name": "__TUNNEL_HOST__"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "protocol": "quic",
+        "action": "reject"
+      }
+    ],
+    "final": "proxy",
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns-via-pc"
+  }
+}
