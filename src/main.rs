@@ -16,7 +16,7 @@ use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -25,14 +25,17 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use opentunnel::{Client, ClientOptions, Event, Route, Routes, State, Storage, Tunnel};
+use opentunnel::{Client, ClientOptions, Event, ProxyProtocol, Route, Routes, State, Storage, Tunnel};
 use qrcode::QrCode;
 use qrcode::render::{svg, unicode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use serde::{Deserialize, Serialize};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
-use wire::{CMD_TCP, KEY_LEN, constant_time_eq, parse_key, password_key, read_handshake};
+use wire::{CMD_TCP, KEY_LEN, constant_time_eq, parse_key, password_key, read_handshake_any};
 
 type AnyError = Box<dyn Error + Send + Sync>;
 
@@ -46,6 +49,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ACTIVITY: usize = 200;
 /// Number of one-second samples kept for the dashboard graphs (60 seconds).
 const HISTORY_LEN: usize = 60;
+/// Visitor networks idle for longer than this are dropped from the dashboard.
+const VISITOR_IDLE_SECS: u64 = 15 * 60;
 
 const SINGBOX_TEMPLATE: &str = include_str!("../config/sing-box-android.json");
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -219,18 +224,58 @@ struct TrafficSample {
     down: u64,
 }
 
-/// One visitor device (identified by its public IP as seen by the relay).
-struct DeviceEntry {
-    /// Visitor connections currently open from this device.
+/// One named device profile: its own access key and its own setup URL token,
+/// so the exit can tell devices apart and each phone/laptop imports separately.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeviceProfile {
+    id: String,
+    name: String,
+    /// Plain access key, needed to render this device's sing-box profile. Absent
+    /// only for a legacy setup started with just the password hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password: Option<String>,
+    /// hex(SHA-224(password)); duplicated here so hash-only mode still works.
+    key: String,
+    /// Random setup-URL path segment; absent when setup links are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    created_at: u64,
+}
+
+impl DeviceProfile {
+    fn handshake_key(&self) -> [u8; KEY_LEN] {
+        parse_key(&self.key).unwrap_or([0u8; KEY_LEN])
+    }
+}
+
+/// Persisted devices file (`devices.json` inside the tunnel data folder).
+#[derive(Serialize, Deserialize)]
+struct DevicesFile {
+    #[serde(default)]
+    version: u32,
+    devices: Vec<DeviceProfile>,
+}
+
+/// Live connection counters for one device profile (not persisted).
+#[derive(Clone, Default)]
+struct DeviceStats {
     active: usize,
-    /// Visitor connections opened from this device since oxidetunnel started.
     total: u64,
-    first_seen: u64,
+    last_seen: u64,
+    last_ip: String,
+}
+
+/// Live counters for one visitor network (IP prefix), not a device identity:
+/// mobile carriers rotate public IPs per connection, so prefixes are grouped.
+#[derive(Clone, Default)]
+struct VisitorNet {
+    active: usize,
+    total: u64,
     last_seen: u64,
 }
 
 struct AppState {
-    /// Label for the phone profile and dashboard (e.g. "home" or "work").
+    /// Label for the dashboard (e.g. "home" or "work").
     name: String,
     /// When set, the dashboard requires HTTP Basic auth with this password.
     ui_password: Option<String>,
@@ -241,13 +286,12 @@ struct AppState {
     routes: RwLock<Routes>,
     /// The running tunnel client, once connected (absent in --local-only mode).
     tunnel: RwLock<Option<Arc<Tunnel>>>,
-    key: RwLock<[u8; KEY_LEN]>,
-    password: RwLock<Option<String>>,
-    /// Rendered sing-box profile served at the setup URL.
-    setup_body: RwLock<Option<Arc<Vec<u8>>>>,
-    setup_token: Option<String>,
-    setup_url: Option<String>,
-    import_link: Option<String>,
+    /// Device profiles (access key + setup token each).
+    profiles: RwLock<Vec<DeviceProfile>>,
+    /// Where the profiles are saved; None in --local-only mode.
+    profiles_file: Option<PathBuf>,
+    /// `https://<route>-setup.<hostname>` when phone setup is being served.
+    setup_base: Option<String>,
     no_setup_reason: Option<String>,
     write_singbox: Option<PathBuf>,
     api: String,
@@ -263,10 +307,10 @@ struct AppState {
     last_sample_totals: Mutex<(u64, u64)>,
     /// Last HISTORY_LEN one-second samples for the dashboard graphs.
     history: Mutex<VecDeque<TrafficSample>>,
-    /// Tunnel connection id -> visitor device key (its IP), for open connections.
-    open_connections: Mutex<HashMap<u32, String>>,
-    /// Every visitor device seen on ROUTE, keyed by visitor IP.
-    devices: Mutex<HashMap<String, DeviceEntry>>,
+    /// Per-device live counters keyed by device id.
+    device_stats: Mutex<HashMap<String, DeviceStats>>,
+    /// Per-visitor-network live counters keyed by network prefix.
+    visitor_nets: Mutex<HashMap<String, VisitorNet>>,
     started: Instant,
 }
 
@@ -283,10 +327,6 @@ fn mutex_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AppState {
-    fn key(&self) -> [u8; KEY_LEN] {
-        *read_lock(&self.key)
-    }
-
     fn is_enabled(&self) -> bool {
         *self.enabled.borrow()
     }
@@ -347,46 +387,238 @@ impl AppState {
         }
     }
 
-    /// Records a visitor connection opened on ROUTE. `peer` comes from the
-    /// OpenTunnel `ConnectionOpened` event and is the visitor's real address as
-    /// seen by the relay (the local TCP peer is always the tunnel client).
-    fn note_connection_opened(&self, conn: u32, peer: &str) {
-        let device = device_key(peer);
-        if device.is_empty() {
-            return;
-        }
-        let now = unix_now();
-        mutex_lock(&self.open_connections).insert(conn, device.clone());
-        let mut devices = mutex_lock(&self.devices);
-        let entry = devices.entry(device).or_insert(DeviceEntry {
-            active: 0,
-            total: 0,
-            first_seen: now,
-            last_seen: now,
-        });
-        entry.active += 1;
-        entry.total += 1;
-        entry.last_seen = now;
+    /// Setup URL for a device profile, when setup links are being served and
+    /// the device has a token.
+    fn setup_url_for(&self, device: &DeviceProfile) -> Option<String> {
+        let base = self.setup_base.as_deref()?;
+        let token = device.token.as_deref()?;
+        Some(format!("{base}/{token}"))
     }
 
-    fn note_connection_closed(&self, conn: u32) {
-        let device = mutex_lock(&self.open_connections).remove(&conn);
-        if let Some(device) = device {
-            let mut devices = mutex_lock(&self.devices);
-            if let Some(entry) = devices.get_mut(&device) {
-                entry.active = entry.active.saturating_sub(1);
-                entry.last_seen = unix_now();
+    /// Profile name shown by sing-box for this device (e.g. "home-phone").
+    fn profile_label_for(&self, device: &DeviceProfile) -> String {
+        if device.name == self.name {
+            self.name.clone()
+        } else {
+            format!("{}-{}", self.name, device.name)
+        }
+    }
+
+    /// The `sing-box://import-remote-profile?...` link encoded in the QR.
+    fn import_link_for(&self, device: &DeviceProfile) -> Option<String> {
+        let url = self.setup_url_for(device)?;
+        Some(build_import_link(&url, &self.profile_label_for(device)))
+    }
+
+    /// Rendered sing-box profile for one device, or None when its plaintext
+    /// access key is unavailable (hash-only mode).
+    fn render_profile_for(&self, device: &DeviceProfile) -> Option<Vec<u8>> {
+        let password = device.password.as_deref()?;
+        let host = {
+            let info = read_lock(&self.info);
+            info.public_url.trim_start_matches("https://").to_string()
+        };
+        render_singbox_config(&host, password)
+            .ok()
+            .map(String::into_bytes)
+    }
+
+    fn save_profiles(&self) -> Result<(), String> {
+        let Some(path) = &self.profiles_file else {
+            return Ok(());
+        };
+        let devices = read_lock(&self.profiles).clone();
+        let file = DevicesFile {
+            version: 1,
+            devices,
+        };
+        let mut text = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
+        text.push('\n');
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(path, text).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Adds a new device profile with its own access key and setup token.
+    fn add_device(&self, name: &str) -> Result<DeviceProfile, String> {
+        let name = validate_device_name(name)?;
+        {
+            let profiles = read_lock(&self.profiles);
+            if profiles
+                .iter()
+                .any(|device| device.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(format!("a device named '{name}' already exists"));
             }
         }
+        let password = random_password()?;
+        let key_hex = String::from_utf8_lossy(&password_key(&password)).into_owned();
+        let mut id = random_device_id()?;
+        while read_lock(&self.profiles).iter().any(|device| device.id == id) {
+            id = random_device_id()?;
+        }
+        let token = if self.setup_base.is_some() {
+            Some(random_token().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let device = DeviceProfile {
+            id,
+            name,
+            password: Some(password),
+            key: key_hex,
+            token,
+            created_at: unix_now(),
+        };
+        write_lock(&self.profiles).push(device.clone());
+        if let Err(error) = self.save_profiles() {
+            write_lock(&self.profiles).retain(|entry| entry.id != device.id);
+            return Err(format!("could not save the devices file: {error}"));
+        }
+        self.push_activity("info", format!("Device '{}' added", device.name));
+        Ok(device)
     }
 
-    /// Called when the event stream lagged and closes may have been missed:
-    /// forget which connections are open so counts rebuild from new events.
-    fn reset_open_connections(&self) {
-        mutex_lock(&self.open_connections).clear();
-        for entry in mutex_lock(&self.devices).values_mut() {
-            entry.active = 0;
+    fn rename_device(&self, id: &str, name: &str) -> Result<(), String> {
+        let name = validate_device_name(name)?;
+        {
+            let profiles = read_lock(&self.profiles);
+            if profiles
+                .iter()
+                .any(|device| device.id != id && device.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(format!("a device named '{name}' already exists"));
+            }
         }
+        let old = {
+            let mut profiles = write_lock(&self.profiles);
+            let Some(device) = profiles.iter_mut().find(|device| device.id == id) else {
+                return Err("no such device".into());
+            };
+            std::mem::replace(&mut device.name, name.clone())
+        };
+        if let Err(error) = self.save_profiles() {
+            if let Some(device) = write_lock(&self.profiles)
+                .iter_mut()
+                .find(|device| device.id == id)
+            {
+                device.name = old;
+            }
+            return Err(format!("could not save the devices file: {error}"));
+        }
+        self.push_activity("info", format!("Device '{old}' renamed to '{name}'"));
+        Ok(())
+    }
+
+    /// Rotates one device's access key. The setup URL stays the same, so the
+    /// device only needs to refresh its Remote profile.
+    fn rotate_device(&self, id: &str) -> Result<(), String> {
+        let new_password = random_password()?;
+        let new_key = String::from_utf8_lossy(&password_key(&new_password)).into_owned();
+        {
+            let mut profiles = write_lock(&self.profiles);
+            let Some(device) = profiles.iter_mut().find(|device| device.id == id) else {
+                return Err("no such device".into());
+            };
+            device.password = Some(new_password.clone());
+            device.key = new_key;
+        }
+        if let Err(error) = self.save_profiles() {
+            return Err(format!("could not save the devices file: {error}"));
+        }
+        let name = read_lock(&self.profiles)
+            .iter()
+            .find(|device| device.id == id)
+            .map(|device| device.name.clone())
+            .unwrap_or_default();
+        let is_primary = read_lock(&self.profiles)
+            .first()
+            .is_some_and(|device| device.id == id);
+        if is_primary {
+            if let Some(path) = &self.write_singbox {
+                let host = {
+                    let info = read_lock(&self.info);
+                    info.public_url.trim_start_matches("https://").to_string()
+                };
+                write_singbox_config(path, &host, &new_password)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        self.push_activity("info", format!("Access key rotated for '{name}'"));
+        Ok(())
+    }
+
+    fn remove_device(&self, id: &str) -> Result<(), String> {
+        {
+            let profiles = read_lock(&self.profiles);
+            if !profiles.iter().any(|device| device.id == id) {
+                return Err("no such device".into());
+            }
+            if profiles.len() <= 1 {
+                return Err("cannot remove the last device".into());
+            }
+        }
+        let removed = {
+            let mut profiles = write_lock(&self.profiles);
+            let Some(index) = profiles.iter().position(|device| device.id == id) else {
+                return Err("no such device".into());
+            };
+            profiles.remove(index)
+        };
+        if let Err(error) = self.save_profiles() {
+            write_lock(&self.profiles).push(removed);
+            return Err(format!("could not save the devices file: {error}"));
+        }
+        mutex_lock(&self.device_stats).remove(id);
+        self.push_activity("info", format!("Device '{}' removed", removed.name));
+        Ok(())
+    }
+
+    /// Records an authenticated connection for a device and its visitor
+    /// network; the returned guard decrements the counters when the connection
+    /// closes (including early returns and panics).
+    fn begin_device_connection(self: &Arc<Self>, device_id: &str, visitor_ip: Option<&str>) -> DeviceGuard {
+        let now = unix_now();
+        let network = visitor_ip.and_then(|ip| visitor_network(ip));
+        {
+            let mut stats = mutex_lock(&self.device_stats);
+            let entry = stats.entry(device_id.to_string()).or_default();
+            entry.active += 1;
+            entry.total += 1;
+            entry.last_seen = now;
+            if let Some(ip) = visitor_ip {
+                entry.last_ip = ip.to_string();
+            }
+        }
+        if let Some(network) = &network {
+            let mut nets = mutex_lock(&self.visitor_nets);
+            let entry = nets.entry(network.clone()).or_default();
+            entry.active += 1;
+            entry.total += 1;
+            entry.last_seen = now;
+        }
+        DeviceGuard {
+            state: Arc::clone(self),
+            device_id: device_id.to_string(),
+            network,
+        }
+    }
+
+    /// Stops counting connections for a removed device (existing sockets end
+    /// when they close; new ones are refused because the key is gone).
+    fn forget_visitors_idle(&self) {
+        let now = unix_now();
+        mutex_lock(&self.visitor_nets).retain(|_, entry| {
+            entry.active > 0 || now.saturating_sub(entry.last_seen) < VISITOR_IDLE_SECS
+        });
     }
 
     /// Takes one graph sample: current connection/device counts and the bytes
@@ -402,9 +634,10 @@ impl AppState {
         };
         let conns = self.active_connections.load(Ordering::Relaxed);
         let devices = {
-            let devices = mutex_lock(&self.devices);
-            devices.values().filter(|entry| entry.active > 0).count()
+            let stats = mutex_lock(&self.device_stats);
+            stats.values().filter(|entry| entry.active > 0).count()
         };
+        self.forget_visitors_idle();
         let sample = TrafficSample {
             t: unix_now(),
             conns,
@@ -418,31 +651,28 @@ impl AppState {
         }
         history.push_back(sample);
     }
+}
 
-    /// Generates a new access key and applies it live: new handshakes use the
-    /// new key, and the profile served at the setup URL is re-rendered.
-    fn rotate_password(&self) -> Result<String, String> {
-        let new_password = random_password()?;
-        let host = {
-            let info = read_lock(&self.info);
-            info.public_url.trim_start_matches("https://").to_string()
-        };
-        let new_key = password_key(&new_password);
-        {
-            let mut body = write_lock(&self.setup_body);
-            if body.is_some() {
-                let rendered = render_singbox_config(&host, &new_password)
-                    .map_err(|error| error.to_string())?;
-                *body = Some(Arc::new(rendered.into_bytes()));
+/// Decrements the device/visitor active counters when a connection ends.
+struct DeviceGuard {
+    state: Arc<AppState>,
+    device_id: String,
+    network: Option<String>,
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        let now = unix_now();
+        if let Some(entry) = mutex_lock(&self.state.device_stats).get_mut(&self.device_id) {
+            entry.active = entry.active.saturating_sub(1);
+            entry.last_seen = now;
+        }
+        if let Some(network) = &self.network {
+            if let Some(entry) = mutex_lock(&self.state.visitor_nets).get_mut(network) {
+                entry.active = entry.active.saturating_sub(1);
+                entry.last_seen = now;
             }
         }
-        if let Some(path) = &self.write_singbox {
-            write_singbox_config(path, &host, &new_password).map_err(|error| error.to_string())?;
-        }
-        *write_lock(&self.key) = new_key;
-        *write_lock(&self.password) = Some(new_password.clone());
-        self.push_activity("info", "Access key rotated".to_string());
-        Ok(new_password)
     }
 }
 
@@ -453,28 +683,41 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Reduces a visitor `peer` ("203.0.113.9:51234", "[2001:db8::1]:443", a bare
-/// address, or an IPv4-mapped IPv6 address) to the device key: its IP without
-/// the port, with IPv4-mapped IPv6 addresses folded to plain IPv4.
-fn device_key(peer: &str) -> String {
-    let trimmed = peer.trim();
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest).to_string()
-    } else if let Some((before, _port)) = trimmed.rsplit_once(':') {
-        // More than one colon means a bare IPv6 address, not host:port.
-        if before.contains(':') {
-            trimmed.to_string()
-        } else {
-            before.to_string()
-        }
-    } else {
-        trimmed.to_string()
-    };
-    let host = host.to_ascii_lowercase();
-    match host.strip_prefix("::ffff:") {
-        Some(v4) if v4.contains('.') => v4.to_string(),
-        _ => host,
+fn validate_device_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 40
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err("device name must be 1-40 printable characters".into());
     }
+    Ok(name.to_string())
+}
+
+fn random_device_id() -> Result<String, String> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|error| format!("cannot generate a device id: {error}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Groups a visitor IP into the network prefix shown on the dashboard: /16 for
+/// IPv4 (mobile carriers rotate addresses within one pool) and /48 for IPv6.
+fn visitor_network(ip: &str) -> Option<String> {
+    let address: IpAddr = ip.trim().parse().ok()?;
+    let address = match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+    Some(match address {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            format!("{}.{}.0.0/16", octets[0], octets[1])
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            format!("{:x}:{:x}:{:x}::/48", segments[0], segments[1], segments[2])
+        }
+    })
 }
 
 #[tokio::main]
@@ -636,18 +879,23 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         .unwrap_or_else(|| DEFAULT_API.to_string());
 
     if options.local_only {
+        let local_profile = DeviceProfile {
+            id: random_device_id()?,
+            name: options.name.clone(),
+            password: options.password_plain.clone(),
+            key: String::from_utf8_lossy(&options.key).into_owned(),
+            token: None,
+            created_at: unix_now(),
+        };
         let state = Arc::new(AppState {
             name: options.name.clone(),
             ui_password: options.ui_password.clone(),
             enabled: watch::channel(true).0,
             routes: RwLock::new(Routes::new()),
             tunnel: RwLock::new(None),
-            key: RwLock::new(options.key),
-            password: RwLock::new(options.password_plain.clone()),
-            setup_body: RwLock::new(None),
-            setup_token: None,
-            setup_url: None,
-            import_link: None,
+            profiles: RwLock::new(vec![local_profile]),
+            profiles_file: None,
+            setup_base: None,
             no_setup_reason: Some("--local-only: there is no OpenTunnel route for the phone setup link.".into()),
             write_singbox: None,
             api: api_display,
@@ -667,8 +915,8 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
             bytes_down: Arc::new(AtomicU64::new(0)),
             last_sample_totals: Mutex::new((0, 0)),
             history: Mutex::new(VecDeque::new()),
-            open_connections: Mutex::new(HashMap::new()),
-            devices: Mutex::new(HashMap::new()),
+            device_stats: Mutex::new(HashMap::new()),
+            visitor_nets: Mutex::new(HashMap::new()),
             started: Instant::now(),
         });
         spawn_sampler(&state);
@@ -707,59 +955,80 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         local.to_string()
     };
     let mut routes = Routes::new();
-    routes.insert(options.route.clone(), Route::new(target));
+    // PROXY protocol v1 makes the tunnel client prepend each visitor's real
+    // address to the local stream, so the exit knows who is connecting even
+    // when only one phone's key authenticates it.
+    routes.insert(
+        options.route.clone(),
+        Route::new(target).with_proxy_protocol(Some(ProxyProtocol::V1)),
+    );
 
     let public_host = format!("{}.{}", options.route, identity.hostname);
     let public_url = format!("https://{public_host}");
 
-    // 4. Phone setup: serve the sing-box profile on ROUTE-setup and describe how
-    //    to import it with one QR scan. The profile contains the access key,
-    //    so the URL carries a random per-run token and works only while we run.
+    // 4. Phone setup: serve each device's sing-box profile at its own token
+    //    under https://<route>-setup.<hostname>/<token>. The profile contains
+    //    the access key, so the URL carries a random persisted token.
     let mut setup_listener = None;
-    let mut setup_url = None;
-    let mut import_link = None;
-    let mut setup_token = None;
-    let mut setup_body = None;
+    let mut setup_base = None;
     let mut no_setup_reason = None;
     if options.no_qr {
         no_setup_reason = Some("--no-qr was given, so the phone setup link is disabled.".into());
+    } else if options.password_plain.is_none() {
+        eprintln!(
+            "oxidetunnel: note: not offering the phone setup link/QR because only the password hash was given (it needs the plain password)"
+        );
+        no_setup_reason = Some(
+            "Only the password hash was given, so the setup profile cannot be generated.".into(),
+        );
     } else {
-        match options.password_plain.as_deref() {
-            Some(password) => {
-                let setup_route = format!("{}-setup", options.route);
-                if setup_route.len() > 63 {
-                    return Err(format!(
-                        "route '{}' is too long to derive a setup route (max 63 characters); use --no-qr or a shorter --route",
-                        options.route
-                    )
-                    .into());
-                }
-                let setup_host = format!("{setup_route}.{}", identity.hostname);
-                let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-                let setup_port = listener.local_addr()?.port();
-                // The setup token is persisted in the tunnel identity folder so
-                // the QR / setup URL stays the same across restarts: sing-box's
-                // Remote profile keeps refreshing and picks up updated profiles.
-                let token = load_or_create_setup_token(&data_root.join(&options.profile).join("setup-token"))?;
-                let body = Arc::new(render_singbox_config(&public_host, password)?.into_bytes());
-                routes.insert(setup_route, Route::new(format!("127.0.0.1:{setup_port}")));
-                let url = format!("https://{setup_host}/{token}");
-                let link = build_import_link(&url, &options.name);
-                setup_url = Some(url);
-                import_link = Some(link);
-                setup_token = Some(token);
-                setup_body = Some(body);
-                setup_listener = Some(listener);
-            }
-            None => {
-                eprintln!(
-                    "oxidetunnel: note: not offering the phone setup link/QR because only the password hash was given (it needs the plain password)"
-                );
-                no_setup_reason = Some(
-                    "Only the password hash was given, so the setup profile cannot be generated.".into(),
-                );
-            }
+        let setup_route = format!("{}-setup", options.route);
+        if setup_route.len() > 63 {
+            return Err(format!(
+                "route '{}' is too long to derive a setup route (max 63 characters); use --no-qr or a shorter --route",
+                options.route
+            )
+            .into());
         }
+        let setup_host = format!("{setup_route}.{}", identity.hostname);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let setup_port = listener.local_addr()?.port();
+        routes.insert(
+            setup_route,
+            Route::new(format!("127.0.0.1:{setup_port}"))
+                .with_proxy_protocol(Some(ProxyProtocol::V1)),
+        );
+        setup_base = Some(format!("https://{setup_host}"));
+        setup_listener = Some(listener);
+    }
+
+    // 4b. Device profiles. Existing installs are migrated on first start: their
+    //     configured access key and persisted setup token become the first
+    //     device, so the existing setup URL keeps working.
+    let profile_dir = data_root.join(&options.profile);
+    let profiles_path = profile_dir.join("devices.json");
+    let mut profiles = load_devices(&profiles_path);
+    if profiles.is_empty() {
+        let token = if setup_base.is_some() {
+            Some(load_or_create_setup_token(&profile_dir.join("setup-token"))?)
+        } else {
+            None
+        };
+        let device = DeviceProfile {
+            id: random_device_id()?,
+            name: options.name.clone(),
+            password: options.password_plain.clone(),
+            key: String::from_utf8_lossy(&options.key).into_owned(),
+            token,
+            created_at: unix_now(),
+        };
+        profiles.push(device);
+        save_devices_file(&profiles_path, &profiles)?;
+        eprintln!(
+            "oxidetunnel: created device profile '{}' ({} device(s) configured)",
+            options.name,
+            profiles.len()
+        );
     }
 
     let state = Arc::new(AppState {
@@ -768,12 +1037,9 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         enabled: watch::channel(true).0,
         routes: RwLock::new(routes.clone()),
         tunnel: RwLock::new(None),
-        key: RwLock::new(options.key),
-        password: RwLock::new(options.password_plain.clone()),
-        setup_body: RwLock::new(setup_body),
-        setup_token,
-        setup_url: setup_url.clone(),
-        import_link: import_link.clone(),
+        profiles: RwLock::new(profiles.clone()),
+        profiles_file: Some(profiles_path),
+        setup_base,
         no_setup_reason,
         write_singbox: options.write_singbox.clone(),
         api: api_display,
@@ -793,8 +1059,8 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         bytes_down: Arc::new(AtomicU64::new(0)),
         last_sample_totals: Mutex::new((0, 0)),
         history: Mutex::new(VecDeque::new()),
-        open_connections: Mutex::new(HashMap::new()),
-        devices: Mutex::new(HashMap::new()),
+        device_stats: Mutex::new(HashMap::new()),
+        visitor_nets: Mutex::new(HashMap::new()),
         started: Instant::now(),
     });
     spawn_sampler(&state);
@@ -842,12 +1108,6 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
                         Event::Stopped { error } => {
                             event_state.set_bridge("stopped", error.clone())
                         }
-                        Event::ConnectionOpened { conn, peer, .. } => {
-                            event_state.note_connection_opened(*conn, peer)
-                        }
-                        Event::ConnectionClosed { conn, .. } => {
-                            event_state.note_connection_closed(*conn)
-                        }
                         _ => {}
                     }
                     if let Some(message) = describe_event(&event) {
@@ -856,7 +1116,6 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
                 }
                 Err(RecvError::Lagged(skipped)) => {
                     eprintln!("oxidetunnel: dropped {skipped} tunnel event(s)");
-                    event_state.reset_open_connections();
                 }
                 Err(RecvError::Closed) => break,
             }
@@ -866,20 +1125,31 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
     println!();
     println!("oxidetunnel: tunnel ready");
     println!("  public URL   : {public_url}");
-    println!("  local exit   : {local} (password auth)");
+    println!("  local exit   : {local} (device access keys)");
     println!("  tunnel data  : {}", data_root.join(&options.profile).display());
-    if let Some(setup_url) = &setup_url {
-        println!("  phone setup  : {setup_url}");
-    }
     println!("  profile name : {}", options.name);
+    println!("  devices      : {}", profiles.len());
+    let mut first_setup: Option<(String, String)> = None;
+    for device in &profiles {
+        match state.setup_url_for(device) {
+            Some(url) => {
+                println!("    - {}: {url}", device.name);
+                if first_setup.is_none() {
+                    if let Some(link) = state.import_link_for(device) {
+                        first_setup = Some((url, link));
+                    }
+                }
+            }
+            None => println!("    - {}: (no setup link)", device.name),
+        }
+    }
     if let Some(path) = &options.write_singbox {
         println!("  sing-box file: {}", path.display());
     }
-    if let Some(setup) = &setup_url {
-        let link = import_link.as_deref().unwrap_or_default();
+    if let Some((setup, link)) = &first_setup {
         println!();
-        println!("Scan this QR code in sing-box for Android (Dashboard -> Profiles -> + -> Scan QR code),");
-        println!("then start the VPN:");
+        println!("Scan this QR code for the first device in sing-box for Android (Dashboard -> Profiles -> + -> Scan QR code),");
+        println!("then start the VPN. Add more devices from the dashboard, each with its own QR/URL:");
         println!();
         if let Err(error) = print_qr(link) {
             eprintln!(
@@ -887,10 +1157,10 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
             );
         }
         println!();
-        println!("The setup link works only while this window is open; it contains the access key.");
+        println!("The setup link only works while this window is open; it contains that device's access key.");
     } else {
         println!();
-        println!("Import the sing-box profile into sing-box for Android and start the VPN.");
+        println!("Import a sing-box profile into sing-box for Android and start the VPN.");
     }
     println!("Keep this window open. Press Ctrl+C to stop.");
     println!();
@@ -1116,8 +1386,55 @@ async fn accept_loop(listener: TcpListener, state: Arc<AppState>) {
     }
 }
 
-async fn handle_connection(mut inbound: TcpStream, state: Arc<AppState>) {
-    let peer = inbound
+/// Reads an optional PROXY protocol v1 preamble (written by the tunnel client
+/// for routes configured with `proxy_protocol = "v1"`), returning the visitor
+/// IP reported by the relay when present. Streams without one pass through
+/// unchanged (e.g. direct local tests).
+async fn read_proxy_v1(
+    stream: TcpStream,
+) -> std::io::Result<(Option<String>, BufReader<TcpStream>)> {
+    let mut reader = BufReader::with_capacity(8 * 1024, stream);
+    if !reader.fill_buf().await?.starts_with(b"PROXY ") {
+        return Ok((None, reader));
+    }
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let (position, length) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated proxy protocol header",
+                ));
+            }
+            (available.iter().position(|byte| *byte == b'\n'), available.len())
+        };
+        if let Some(position) = position {
+            line.extend_from_slice(&reader.fill_buf().await?[..=position]);
+            reader.consume(position + 1);
+            break;
+        }
+        line.extend_from_slice(reader.fill_buf().await?);
+        reader.consume(length);
+        if line.len() > 108 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "proxy protocol header too long",
+            ));
+        }
+    }
+    let text = String::from_utf8_lossy(&line);
+    let parts: Vec<&str> = text.trim_end_matches(['\r', '\n']).split(' ').collect();
+    let ip = if parts.len() >= 6 && matches!(parts[1], "TCP4" | "TCP6") {
+        parts[2].parse::<IpAddr>().ok().map(|ip| ip.to_string())
+    } else {
+        None
+    };
+    Ok((ip, reader))
+}
+
+async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
+    let local_peer = inbound
         .peer_addr()
         .map(|address| address.to_string())
         .unwrap_or_else(|_| "?".into());
@@ -1129,25 +1446,42 @@ async fn handle_connection(mut inbound: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    // Snapshot the key: rotating the password applies to new connections only.
-    let key = state.key();
-    let request = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake(&mut inbound, &key))
-        .await
-    {
-        Ok(Ok(request)) => request,
+    // Snapshot the device keys: adding, rotating or removing a device applies
+    // to new connections only.
+    let profiles = read_lock(&state.profiles).clone();
+    let keys: Vec<[u8; KEY_LEN]> = profiles
+        .iter()
+        .map(DeviceProfile::handshake_key)
+        .collect();
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (visitor_ip, mut reader) = read_proxy_v1(inbound).await?;
+        let (request, index) = read_handshake_any(&mut reader, &keys).await?;
+        Ok::<_, wire::Error>((visitor_ip, reader, request, index))
+    })
+    .await;
+    let (visitor_ip, inbound_reader, request, index) = match handshake {
+        Ok(Ok(parts)) => parts,
         Ok(Err(error)) => {
             let message = format!("handshake failed: {error}");
-            eprintln!("oxidetunnel: [local exit {peer}] {message}");
-            state.push_activity("error", format!("{peer}: {message}"));
+            eprintln!("oxidetunnel: [local exit {local_peer}] {message}");
+            state.push_activity("error", format!("{local_peer}: {message}"));
             return;
         }
         Err(_) => {
             let message = "handshake timed out".to_string();
-            eprintln!("oxidetunnel: [local exit {peer}] {message}");
-            state.push_activity("error", format!("{peer}: {message}"));
+            eprintln!("oxidetunnel: [local exit {local_peer}] {message}");
+            state.push_activity("error", format!("{local_peer}: {message}"));
             return;
         }
     };
+    let Some(profile) = profiles.get(index) else {
+        return;
+    };
+    let peer = visitor_ip.clone().unwrap_or_else(|| local_peer.clone());
+    // Authenticated connection: count it against this device profile until the
+    // guard drops at the end of the function.
+    let _device_guard = state.begin_device_connection(&profile.id, visitor_ip.as_deref());
+    let device_name = profile.name.clone();
 
     if request.command != CMD_TCP {
         let message = format!(
@@ -1155,7 +1489,7 @@ async fn handle_connection(mut inbound: TcpStream, state: Arc<AppState>) {
             request.command
         );
         eprintln!("oxidetunnel: [local exit {peer}] {message}");
-        state.push_activity("error", message);
+        state.push_activity("error", format!("[{device_name}] {message}"));
         return;
     }
 
@@ -1175,13 +1509,13 @@ async fn handle_connection(mut inbound: TcpStream, state: Arc<AppState>) {
         Ok(Err(error)) => {
             let message = format!("CONNECT {target_text} failed: {error}");
             eprintln!("oxidetunnel: [local exit {peer}] {message}");
-            state.push_activity("error", message);
+            state.push_activity("error", format!("[{device_name}] {message}"));
             return;
         }
         Err(_) => {
             let message = format!("CONNECT {target_text} timed out");
             eprintln!("oxidetunnel: [local exit {peer}] {message}");
-            state.push_activity("error", message);
+            state.push_activity("error", format!("[{device_name}] {message}"));
             return;
         }
     };
@@ -1191,13 +1525,13 @@ async fn handle_connection(mut inbound: TcpStream, state: Arc<AppState>) {
     // away on the TCP path (its `trojan` outbound wire format).
     state.active_connections.fetch_add(1, Ordering::Relaxed);
     state.total_connections.fetch_add(1, Ordering::Relaxed);
-    eprintln!("oxidetunnel: [local exit {peer}] CONNECT {target_text}");
-    state.push_activity("open", format!("CONNECT {target_text}"));
+    eprintln!("oxidetunnel: [local exit {peer}] ({device_name}) CONNECT {target_text}");
+    state.push_activity("open", format!("[{device_name}] CONNECT {target_text}"));
 
     // Count bytes as they flow: inbound reads are uploads (phone -> target),
     // inbound writes are downloads (target -> phone).
     let mut counted_inbound = CountingIo {
-        inner: inbound,
+        inner: inbound_reader,
         read_bytes: Arc::clone(&state.bytes_up),
         write_bytes: Arc::clone(&state.bytes_down),
     };
@@ -1215,12 +1549,12 @@ async fn handle_connection(mut inbound: TcpStream, state: Arc<AppState>) {
         Ok((sent, received)) => {
             let message = format!("{target_text} closed (sent {sent} B, received {received} B)");
             eprintln!("oxidetunnel: [local exit {peer}] {message}");
-            state.push_activity("closed", message);
+            state.push_activity("closed", format!("[{device_name}] {message}"));
         }
         Err(error) => {
             let message = format!("{target_text} relay error: {error}");
             eprintln!("oxidetunnel: [local exit {peer}] {message}");
-            state.push_activity("error", message);
+            state.push_activity("error", format!("[{device_name}] {message}"));
         }
     }
 }
@@ -1233,6 +1567,7 @@ struct HttpRequest {
     method: String,
     path: String,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 impl HttpRequest {
@@ -1251,7 +1586,7 @@ where
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let header_end = loop {
         if head.len() > 16384 {
             return None;
         }
@@ -1259,14 +1594,14 @@ where
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
             Ok(Ok(read)) => {
                 head.extend_from_slice(&chunk[..read]);
-                if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                if let Some(position) = head.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break position + 4;
                 }
             }
         }
-    }
+    };
 
-    let text = String::from_utf8_lossy(&head);
+    let text = String::from_utf8_lossy(&head[..header_end]);
     let mut lines = text.lines();
     let mut request_line = lines.next()?.split_whitespace();
     let method = request_line.next()?.to_string();
@@ -1281,21 +1616,42 @@ where
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 64 * 1024 {
+        return None;
+    }
+    let mut body = head[header_end..].to_vec();
+    body.truncate(content_length);
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let want = remaining.min(chunk.len());
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..want])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+            Ok(Ok(read)) => body.extend_from_slice(&chunk[..read]),
+        }
+    }
     Some(HttpRequest {
         method,
         path,
         headers,
+        body,
     })
 }
 
-async fn write_http_response(
-    mut stream: TcpStream,
+async fn write_http_response<W>(
+    mut stream: W,
     status: &str,
     content_type: &str,
     body: &[u8],
     head_only: bool,
     extra_headers: &str,
-) {
+) where
+    W: AsyncWrite + Unpin,
+{
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
@@ -1326,15 +1682,22 @@ async fn setup_accept_loop(listener: TcpListener, state: Arc<AppState>) {
     }
 }
 
-async fn handle_setup_connection(mut stream: TcpStream, state: Arc<AppState>) {
+async fn handle_setup_connection(stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_nodelay(true);
-    let Some(request) = read_http_request(&mut stream).await else {
+    // ROUTE-setup uses PROXY protocol v1 too; skip its preamble.
+    let (_, mut reader) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_proxy_v1(stream)).await
+    {
+        Ok(Ok(parts)) => parts,
+        _ => return,
+    };
+    let Some(request) = read_http_request(&mut reader).await else {
         return;
     };
+    let mut stream = reader.into_inner();
     let head_only = request.method == "HEAD";
     if request.method != "GET" && request.method != "HEAD" {
         write_http_response(
-            stream,
+            &mut stream,
             "405 Method Not Allowed",
             "text/plain; charset=utf-8",
             b"method not allowed\n",
@@ -1345,15 +1708,25 @@ async fn handle_setup_connection(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    let token_matches = state
-        .setup_token
-        .as_deref()
-        .is_some_and(|token| request.path.strip_prefix('/') == Some(token));
-    let body = { read_lock(&state.setup_body).clone() };
-    match (token_matches, body) {
-        (true, Some(body)) => {
+    // GET /<token>: one token per device profile.
+    let token = request
+        .path
+        .strip_prefix('/')
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let device = if token.len() == 32 {
+        read_lock(&state.profiles)
+            .iter()
+            .find(|device| device.token.as_deref() == Some(token.as_str()))
+            .cloned()
+    } else {
+        None
+    };
+    let body = device.as_ref().and_then(|device| state.render_profile_for(device));
+    match body {
+        Some(body) => {
             write_http_response(
-                stream,
+                &mut stream,
                 "200 OK",
                 "application/json; charset=utf-8",
                 &body,
@@ -1362,9 +1735,9 @@ async fn handle_setup_connection(mut stream: TcpStream, state: Arc<AppState>) {
             )
             .await;
         }
-        _ => {
+        None => {
             write_http_response(
-                stream,
+                &mut stream,
                 "404 Not Found",
                 "text/plain; charset=utf-8",
                 b"not found\n",
@@ -1445,6 +1818,81 @@ async fn handle_ui_connection(mut stream: TcpStream, state: Arc<AppState>) {
     }
     let head_only = request.method == "HEAD";
 
+    // GET /api/devices/<id>/qr.svg: QR for one device's import link.
+    if request.method == "GET" || request.method == "HEAD" {
+        if let Some(id) = request
+            .path
+            .strip_prefix("/api/devices/")
+            .and_then(|rest| rest.strip_suffix("/qr.svg"))
+        {
+            let (status, content_type, body): (&str, &str, Vec<u8>) = match qr_svg(&state, id) {
+                Some(svg) => ("200 OK", "image/svg+xml; charset=utf-8", svg.into_bytes()),
+                None => (
+                    "404 Not Found",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"no setup link for that device"}"#.to_vec(),
+                ),
+            };
+            write_http_response(stream, status, content_type, &body, head_only, "").await;
+            return;
+        }
+    }
+
+    let device_post = matches!(
+        request.path.as_str(),
+        "/api/devices" | "/api/devices/rename" | "/api/devices/rotate" | "/api/devices/remove"
+    ) && request.method == "POST";
+    let csrf_ok = request.header("x-oxidetunnel") == Some("1");
+    if device_post {
+        if !csrf_ok {
+            write_http_response(
+                stream,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"missing X-OxideTunnel header"}"#,
+                false,
+                "",
+            )
+            .await;
+            return;
+        }
+        let result = match request.path.as_str() {
+            "/api/devices" => json_field(&request, "name")
+                .ok_or_else(|| "missing device name".to_string())
+                .and_then(|name| state.add_device(&name).map(|_| ())),
+            "/api/devices/rename" => json_field(&request, "id")
+                .zip(json_field(&request, "name"))
+                .ok_or_else(|| "missing device id or name".to_string())
+                .and_then(|(id, name)| state.rename_device(&id, &name)),
+            "/api/devices/rotate" => json_field(&request, "id")
+                .ok_or_else(|| "missing device id".to_string())
+                .and_then(|id| state.rotate_device(&id)),
+            "/api/devices/remove" => json_field(&request, "id")
+                .ok_or_else(|| "missing device id".to_string())
+                .and_then(|id| state.remove_device(&id)),
+            _ => unreachable!(),
+        };
+        let (status, body): (&str, Vec<u8>) = match result {
+            Ok(()) => ("200 OK", status_json(&state).into_bytes()),
+            Err(error) => (
+                "400 Bad Request",
+                serde_json::json!({ "ok": false, "error": error })
+                    .to_string()
+                    .into_bytes(),
+            ),
+        };
+        write_http_response(
+            stream,
+            status,
+            "application/json; charset=utf-8",
+            &body,
+            false,
+            "",
+        )
+        .await;
+        return;
+    }
+
     let (status, content_type, body): (&str, &str, Vec<u8>) =
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/") | ("HEAD", "/") => (
@@ -1480,42 +1928,8 @@ async fn handle_ui_connection(mut stream: TcpStream, state: Arc<AppState>) {
                         .into_bytes(),
                 )
             }
-            ("GET", "/api/qr.svg") => match qr_svg(&state) {
-                Some(svg) => ("200 OK", "image/svg+xml; charset=utf-8", svg.into_bytes()),
-                None => (
-                    "404 Not Found",
-                    "application/json; charset=utf-8",
-                    br#"{"ok":false,"error":"no phone setup link is active in this run"}"#.to_vec(),
-                ),
-            },
-            ("POST", "/api/rotate-password") => {
-                // Requiring a custom header makes cross-origin browser POSTs fail
-                // their CORS preflight, so other websites cannot rotate the password.
-                if request.header("x-oxidetunnel") != Some("1") {
-                    (
-                        "403 Forbidden",
-                        "application/json; charset=utf-8",
-                        br#"{"ok":false,"error":"missing X-OxideTunnel header"}"#.to_vec(),
-                    )
-                } else {
-                    match state.rotate_password() {
-                        Ok(_) => (
-                            "200 OK",
-                            "application/json; charset=utf-8",
-                            status_json(&state).into_bytes(),
-                        ),
-                        Err(error) => (
-                            "400 Bad Request",
-                            "application/json; charset=utf-8",
-                            serde_json::json!({ "ok": false, "error": error })
-                                .to_string()
-                                .into_bytes(),
-                        ),
-                    }
-                }
-            }
             ("POST", "/api/vpn/on") | ("POST", "/api/vpn/off") => {
-                if request.header("x-oxidetunnel") != Some("1") {
+                if !csrf_ok {
                     (
                         "403 Forbidden",
                         "application/json; charset=utf-8",
@@ -1548,6 +1962,11 @@ async fn handle_ui_connection(mut stream: TcpStream, state: Arc<AppState>) {
     write_http_response(stream, status, content_type, &body, head_only, "").await;
 }
 
+fn json_field(request: &HttpRequest, field: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&request.body).ok()?;
+    value.get(field)?.as_str().map(str::to_string)
+}
+
 fn status_json(state: &AppState) -> String {
     let (bridge, last_error, public_url, profile, route, listen, started_at) = {
         let info = read_lock(&state.info);
@@ -1561,8 +1980,6 @@ fn status_json(state: &AppState) -> String {
             info.started_at,
         )
     };
-    let password = read_lock(&state.password).clone();
-    let qr_available = read_lock(&state.setup_body).is_some() && state.import_link.is_some();
     let activity: Vec<serde_json::Value> = {
         let activity = mutex_lock(&state.activity);
         activity
@@ -1572,30 +1989,62 @@ fn status_json(state: &AppState) -> String {
             })
             .collect()
     };
+    let profiles = read_lock(&state.profiles).clone();
+    let stats = mutex_lock(&state.device_stats).clone();
     let (active_devices, devices): (usize, Vec<serde_json::Value>) = {
-        let devices = mutex_lock(&state.devices);
-        let mut entries: Vec<(&String, &DeviceEntry)> = devices.iter().collect();
+        let mut active = 0usize;
+        let list = profiles
+            .iter()
+            .map(|device| {
+                let entry = stats.get(&device.id).cloned().unwrap_or_default();
+                if entry.active > 0 {
+                    active += 1;
+                }
+                serde_json::json!({
+                    "id": device.id,
+                    "name": device.name,
+                    "profile": state.profile_label_for(device),
+                    "url": state.setup_url_for(device),
+                    "import_link": state.import_link_for(device),
+                    "access_key": device.password,
+                    "active": entry.active,
+                    "total": entry.total,
+                    "last_seen": entry.last_seen,
+                    "last_ip": entry.last_ip,
+                    "created_at": device.created_at,
+                })
+            })
+            .collect();
+        (active, list)
+    };
+    let visitors: Vec<serde_json::Value> = {
+        let nets = mutex_lock(&state.visitor_nets);
+        let mut entries: Vec<(&String, &VisitorNet)> = nets.iter().collect();
         entries.sort_by(|a, b| {
             b.1.active
                 .cmp(&a.1.active)
                 .then_with(|| b.1.last_seen.cmp(&a.1.last_seen))
                 .then_with(|| a.0.cmp(b.0))
         });
-        let active = entries.iter().filter(|(_, entry)| entry.active > 0).count();
-        let list = entries
+        entries
             .into_iter()
-            .map(|(device, entry)| {
+            .map(|(network, entry)| {
                 serde_json::json!({
-                    "device": device,
+                    "network": network,
                     "active": entry.active,
                     "total": entry.total,
-                    "first_seen": entry.first_seen,
                     "last_seen": entry.last_seen,
                 })
             })
-            .collect();
-        (active, list)
+            .collect()
     };
+    let primary = profiles.first();
+    let primary_setup_url = primary.and_then(|device| state.setup_url_for(device));
+    let primary_import_link = primary.and_then(|device| state.import_link_for(device));
+    let primary_key = primary.and_then(|device| device.password.clone());
+    let qr_available = profiles
+        .iter()
+        .any(|device| state.setup_url_for(device).is_some());
     let (history, last_up, last_down): (Vec<serde_json::Value>, u64, u64) = {
         let history = mutex_lock(&state.history);
         let last_up = history.back().map(|sample| sample.up).unwrap_or(0);
@@ -1627,8 +2076,8 @@ fn status_json(state: &AppState) -> String {
         "bridge": bridge,
         "last_error": last_error,
         "public_url": public_url,
-        "setup_url": state.setup_url,
-        "import_link": state.import_link,
+        "setup_url": primary_setup_url,
+        "import_link": primary_import_link,
         "no_setup_reason": state.no_setup_reason,
         "qr_available": qr_available,
         "profile": profile,
@@ -1640,16 +2089,21 @@ fn status_json(state: &AppState) -> String {
         "active_connections": state.active_connections.load(Ordering::Relaxed),
         "active_devices": active_devices,
         "devices": devices,
+        "visitors": visitors,
         "traffic": traffic,
         "history": history,
-        "access_key": password,
+        "access_key": primary_key,
         "activity": activity,
     })
     .to_string()
 }
 
-fn qr_svg(state: &AppState) -> Option<String> {
-    let link = state.import_link.as_deref()?;
+fn qr_svg(state: &AppState, device_id: &str) -> Option<String> {
+    let link = {
+        let profiles = read_lock(&state.profiles);
+        let device = profiles.iter().find(|device| device.id == device_id)?;
+        state.import_link_for(device)?
+    };
     let code = QrCode::new(link.as_bytes()).ok()?;
     Some(
         code.render::<svg::Color>()
@@ -1724,6 +2178,64 @@ fn load_or_create_setup_token(path: &Path) -> Result<String, AnyError> {
     Ok(token)
 }
 
+/// Loads `devices.json`, keeping only well-formed, unique entries.
+fn load_devices(path: &Path) -> Vec<DeviceProfile> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let file: DevicesFile = match serde_json::from_str(&text) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "oxidetunnel: warning: could not read {} ({error}); starting a fresh devices file",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+    let mut devices = Vec::new();
+    for mut device in file.devices {
+        device.name = device.name.trim().to_string();
+        if device.id.is_empty()
+            || device.name.is_empty()
+            || parse_key(&device.key).is_err()
+            || devices.iter().any(|existing: &DeviceProfile| {
+                existing.id == device.id || existing.name.eq_ignore_ascii_case(&device.name)
+            })
+        {
+            continue;
+        }
+        if let Some(token) = &device.token {
+            if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                device.token = None;
+            } else {
+                device.token = Some(token.to_ascii_lowercase());
+            }
+        }
+        devices.push(device);
+    }
+    devices
+}
+
+fn save_devices_file(path: &Path, devices: &[DeviceProfile]) -> Result<(), AnyError> {
+    let file = DevicesFile {
+        version: 1,
+        devices: devices.to_vec(),
+    };
+    let mut text = serde_json::to_string_pretty(&file)?;
+    text.push('\n');
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// 32-character password from a 64-symbol alphabet (each random byte selects one
 /// symbol, so the distribution is uniform).
 fn random_password() -> Result<String, String> {
@@ -1771,27 +2283,23 @@ fn print_qr(text: &str) -> Result<(), AnyError> {
 mod tests {
     use super::*;
 
-    fn test_state() -> AppState {
-        let link = build_import_link(
-            "https://vpn-setup.abc.opentunnel.xyz/0123456789abcdef0123456789abcdef",
-            "home",
-        );
-        AppState {
+    fn test_state() -> Arc<AppState> {
+        Arc::new(AppState {
             name: "home".into(),
             ui_password: None,
             enabled: watch::channel(true).0,
             routes: RwLock::new(Routes::new()),
             tunnel: RwLock::new(None),
-            key: RwLock::new(password_key("old-password")),
-            password: RwLock::new(Some("old-password".into())),
-            setup_body: RwLock::new(Some(Arc::new(
-                render_singbox_config("vpn.abc.opentunnel.xyz", "old-password")
-                    .unwrap()
-                    .into_bytes(),
-            ))),
-            setup_token: Some("0123456789abcdef0123456789abcdef".into()),
-            setup_url: Some("https://vpn-setup.abc.opentunnel.xyz/0123456789abcdef0123456789abcdef".into()),
-            import_link: Some(link),
+            profiles: RwLock::new(vec![DeviceProfile {
+                id: "dev00001".into(),
+                name: "home".into(),
+                password: Some("old-password".into()),
+                key: String::from_utf8_lossy(&password_key("old-password")).into_owned(),
+                token: Some("0123456789abcdef0123456789abcdef".into()),
+                created_at: 0,
+            }]),
+            profiles_file: None,
+            setup_base: Some("https://vpn-setup.abc.opentunnel.xyz".into()),
             no_setup_reason: None,
             write_singbox: None,
             api: DEFAULT_API.into(),
@@ -1811,10 +2319,10 @@ mod tests {
             bytes_down: Arc::new(AtomicU64::new(0)),
             last_sample_totals: Mutex::new((0, 0)),
             history: Mutex::new(VecDeque::new()),
-            open_connections: Mutex::new(HashMap::new()),
-            devices: Mutex::new(HashMap::new()),
+            device_stats: Mutex::new(HashMap::new()),
+            visitor_nets: Mutex::new(HashMap::new()),
             started: Instant::now(),
-        }
+        })
     }
 
     #[test]
@@ -1970,7 +2478,7 @@ mod tests {
     #[test]
     fn sample_traffic_records_rates_history_and_totals() {
         let state = test_state();
-        state.note_connection_opened(1, "203.0.113.9:51234");
+        let guard = state.begin_device_connection("dev00001", Some("203.0.113.9"));
         state.bytes_up.store(1_500, Ordering::Relaxed);
         state.bytes_down.store(9_000, Ordering::Relaxed);
         state.sample_traffic();
@@ -2000,6 +2508,7 @@ mod tests {
         }
         let value: serde_json::Value = serde_json::from_str(&status_json(&state)).unwrap();
         assert_eq!(value["history"].as_array().unwrap().len(), HISTORY_LEN);
+        drop(guard);
     }
 
     #[test]
@@ -2065,21 +2574,26 @@ mod tests {
     }
 
     #[test]
-    fn rotating_the_password_updates_key_and_served_profile() {
+    fn rotating_one_device_updates_only_its_key_and_profile() {
         let state = test_state();
-        let new_password = state.rotate_password().unwrap();
+        let other = state.add_device("tablet").unwrap();
+        let other_key = other.handshake_key();
+        state.rotate_device("dev00001").unwrap();
+        let profiles = read_lock(&state.profiles).clone();
+        let primary = profiles.iter().find(|d| d.id == "dev00001").unwrap();
+        let new_password = primary.password.clone().unwrap();
         assert_eq!(new_password.len(), 32);
-        assert_eq!(state.key(), password_key(&new_password));
-        assert_eq!(
-            read_lock(&state.password).as_deref(),
-            Some(new_password.as_str())
-        );
-        let body = { read_lock(&state.setup_body).clone().unwrap() };
+        assert_ne!(new_password, "old-password");
+        assert_eq!(primary.handshake_key(), password_key(&new_password));
+        assert_eq!(primary.token.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        let body = state.render_profile_for(primary).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["outbounds"][0]["password"], new_password.as_str());
         assert_eq!(value["outbounds"][0]["server"], "vpn.abc.opentunnel.xyz");
-        assert_ne!(state.key(), password_key("old-password"));
-        assert_eq!(mutex_lock(&state.activity).len(), 1);
+        // The other device is untouched by this rotation.
+        let tablet = profiles.iter().find(|d| d.id == other.id).unwrap();
+        assert_eq!(tablet.handshake_key(), other_key);
+        assert_eq!(mutex_lock(&state.activity).len(), 2);
     }
 
     #[test]
@@ -2091,7 +2605,16 @@ mod tests {
         assert_eq!(value["access_key"], "old-password");
         assert_eq!(value["active_connections"], 2);
         assert_eq!(value["active_devices"], 0);
-        assert!(value["devices"].is_array());
+        let devices = value["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0]["name"], "home");
+        assert_eq!(devices[0]["access_key"], "old-password");
+        assert_eq!(
+            devices[0]["url"],
+            "https://vpn-setup.abc.opentunnel.xyz/0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(devices[0]["active"], 0);
+        assert!(value["visitors"].is_array());
         assert_eq!(value["name"], "home");
         assert_eq!(value["enabled"], true);
         assert!(value["traffic"].is_object());
@@ -2103,78 +2626,116 @@ mod tests {
     }
 
     #[test]
-    fn qr_svg_is_served_for_the_setup_link() {
+    fn qr_svg_is_served_for_a_device_setup_link() {
         let state = test_state();
-        let svg = qr_svg(&state).unwrap();
+        let svg = qr_svg(&state, "dev00001").unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("viewBox"));
+        assert!(qr_svg(&state, "missing").is_none());
     }
 
     #[test]
-    fn device_key_strips_the_port_and_normalizes_addresses() {
-        assert_eq!(device_key("203.0.113.9:51234"), "203.0.113.9");
-        assert_eq!(device_key("203.0.113.9"), "203.0.113.9");
-        assert_eq!(device_key("[2001:db8::1]:443"), "2001:db8::1");
-        assert_eq!(device_key("2001:DB8::1"), "2001:db8::1");
-        assert_eq!(device_key("::ffff:198.51.100.7"), "198.51.100.7");
-        assert_eq!(device_key("[::ffff:198.51.100.7]:8080"), "198.51.100.7");
-        assert_eq!(device_key(""), "");
+    fn visitor_networks_group_mobile_ip_churn() {
+        assert_eq!(visitor_network("203.0.113.9").as_deref(), Some("203.0.0.0/16"));
+        assert_eq!(visitor_network("72.50.7.53").as_deref(), Some("72.50.0.0/16"));
+        assert_eq!(
+            visitor_network("2606:5f00:9001:df0e::19").as_deref(),
+            Some("2606:5f00:9001::/48")
+        );
+        assert_eq!(visitor_network("::ffff:198.51.100.7").as_deref(), Some("198.51.0.0/16"));
+        assert_eq!(visitor_network("not-an-ip"), None);
     }
 
     #[test]
-    fn tracks_active_devices_by_visitor_ip() {
+    fn tracks_connections_per_device_key_not_per_visitor_ip() {
         let state = test_state();
-        // Two connections from the same phone (different source ports) = one device.
-        state.note_connection_opened(1, "203.0.113.9:51234");
-        state.note_connection_opened(2, "203.0.113.9:51235");
-        state.note_connection_opened(3, "[2001:db8::1]:443");
-        state.note_connection_opened(4, "::ffff:198.51.100.7");
+        let tablet = state.add_device("tablet").unwrap();
+        assert_eq!(tablet.name, "tablet");
+        assert_eq!(tablet.token.as_deref().map(str::len), Some(32));
+        assert_ne!(tablet.token, Some("0123456789abcdef0123456789abcdef".to_string()));
+        // Two connections on the phone's key from two rotating carrier IPs,
+        // plus one on the tablet's key: two devices, three visitor networks.
+        let phone_a = state.begin_device_connection("dev00001", Some("72.50.4.68"));
+        let phone_b = state.begin_device_connection("dev00001", Some("172.56.163.202"));
+        let tablet_a = state.begin_device_connection(&tablet.id, Some("72.50.4.68"));
 
         let value: serde_json::Value = serde_json::from_str(&status_json(&state)).unwrap();
-        assert_eq!(value["active_devices"], 3);
+        assert_eq!(value["active_devices"], 2);
         let devices = value["devices"].as_array().unwrap();
-        assert_eq!(devices.len(), 3);
-        let phone = devices
-            .iter()
-            .find(|d| d["device"] == "203.0.113.9")
-            .expect("phone device");
+        let phone = devices.iter().find(|d| d["name"] == "home").unwrap();
         assert_eq!(phone["active"], 2);
         assert_eq!(phone["total"], 2);
-        assert!(devices.iter().any(|d| d["device"] == "198.51.100.7"));
+        assert_eq!(phone["last_ip"], "172.56.163.202");
+        let tablet_entry = devices.iter().find(|d| d["name"] == "tablet").unwrap();
+        assert_eq!(tablet_entry["active"], 1);
+        let visitors = value["visitors"].as_array().unwrap();
+        assert_eq!(visitors.len(), 2);
+        let shared = visitors.iter().find(|v| v["network"] == "72.50.0.0/16").unwrap();
+        assert_eq!(shared["active"], 2);
+        assert_eq!(shared["total"], 2);
 
-        // Closing one of the phone's connections keeps the device active.
-        state.note_connection_closed(1);
+        // Dropping the guard closes one connection without underflowing.
+        drop(phone_a);
         let value: serde_json::Value = serde_json::from_str(&status_json(&state)).unwrap();
-        assert_eq!(value["active_devices"], 3);
         let phone = value["devices"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|d| d["device"] == "203.0.113.9")
+            .find(|d| d["name"] == "home")
             .cloned()
             .unwrap();
         assert_eq!(phone["active"], 1);
         assert_eq!(phone["total"], 2);
-
-        // Closing the rest leaves the device listed with zero active connections.
-        state.note_connection_closed(2);
-        state.note_connection_closed(3);
-        state.note_connection_closed(4);
-        state.note_connection_closed(4); // unknown id: must not underflow or panic
+        drop(phone_b);
+        drop(tablet_a);
         let value: serde_json::Value = serde_json::from_str(&status_json(&state)).unwrap();
         assert_eq!(value["active_devices"], 0);
-        assert_eq!(value["devices"].as_array().unwrap().len(), 3);
-        assert!(value["devices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|d| d["active"] == 0));
+        assert!(value["devices"].as_array().unwrap().iter().all(|d| d["active"] == 0));
+    }
 
-        // Reopening counts up again, and a lagging event stream resets open counts.
-        state.note_connection_opened(5, "203.0.113.9:60000");
-        state.reset_open_connections();
-        let value: serde_json::Value = serde_json::from_str(&status_json(&state)).unwrap();
-        assert_eq!(value["active_devices"], 0);
+    #[test]
+    fn device_profiles_round_trip_and_can_be_removed() {
+        let dir = std::env::temp_dir().join(format!("oxidetunnel-devices-test-{}", std::process::id()));
+        let path = dir.join("devices.json");
+        let _ = fs::remove_dir_all(&dir);
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().profiles_file = Some(path.clone());
+        let added = state.add_device("phone").unwrap();
+        assert!(state.add_device("PHONE").is_err());
+        state.rename_device(&added.id, "pixel").unwrap();
+        state.rotate_device(&added.id).unwrap();
+        let loaded = load_devices(&path);
+        assert_eq!(loaded.len(), 2);
+        let pixel = loaded.iter().find(|d| d.id == added.id).unwrap();
+        assert_eq!(pixel.name, "pixel");
+        assert!(pixel.password.is_some());
+        assert_ne!(pixel.handshake_key(), added.handshake_key());
+        // Removing one device works; the last one is protected.
+        state.remove_device(&added.id).unwrap();
+        assert_eq!(read_lock(&state.profiles).len(), 1);
+        assert!(state.remove_device("dev00001").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_v1_preamble_reports_visitor_ip_and_keeps_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"PROXY TCP4 203.0.113.9 0.0.0.0 51234 443\r\nhello")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let (ip, mut reader) = read_proxy_v1(stream).await.unwrap();
+        assert_eq!(ip.as_deref(), Some("203.0.113.9"));
+        let mut payload = [0u8; 5];
+        reader.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"hello");
+        client.await.unwrap();
     }
 
     fn http_request_with_auth(header: Option<&str>) -> HttpRequest {
@@ -2186,6 +2747,7 @@ mod tests {
             method: "GET".into(),
             path: "/".into(),
             headers,
+            body: Vec::new(),
         }
     }
 

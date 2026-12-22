@@ -1,6 +1,6 @@
 [package]
 name = "oxidetunnel"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 description = "OxideTunnel - a VPN-style exit proxy over OpenTunnel, for a phone-to-PC tunnel"
 license = "MIT"
@@ -27,6 +27,7 @@ getrandom = "0.3"
 hex = "0.4"
 opentunnel = "0.6"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }

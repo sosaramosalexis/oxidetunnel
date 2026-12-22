@@ -166,6 +166,23 @@
   .note { color: var(--text-3); font-size: 12px; margin-top: 11px; line-height: 1.55; }
   .note b { color: var(--text-2); font-weight: 500; }
 
+  /* ---------- devices & setup ---------- */
+  .device-list .dev-row { align-items: center; gap: 8px; padding: 9px 6px; }
+  .dev-row .dev-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .dev-row .dev-meta { width: 100%; color: var(--text-3); font-size: 11.5px; }
+  .dev-row .dev-actions { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-left: auto; }
+  .tbtn.sm { padding: 3px 7px; font-size: 11px; }
+  .add-device { display: flex; gap: 8px; margin-top: 12px; }
+  .add-device input {
+    flex: 1; min-width: 0; font: inherit; font-size: 12.5px; color: var(--text); background: var(--inset);
+    border: 1px solid var(--line-2); border-radius: 2px; padding: 7px 10px; outline: none;
+  }
+  .add-device input:focus { border-color: var(--accent); }
+  .add-device input::placeholder { color: var(--dim); }
+  .reveal-panel { margin-top: 14px; padding: 14px 12px 10px; border: 1px solid var(--line-2); border-radius: 2px; background: var(--inset); }
+  .reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; font-size: 12px; color: var(--text-2); }
+  .reveal-head .swap > span { white-space: nowrap; }
+
   /* ---------- traffic ---------- */
   .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
   @media (max-width: 620px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -236,12 +253,11 @@
   <nav class="index" aria-label="Sections">
     <span class="index-label">index:</span>
     <a href="#sec-connection"><span class="swap"><span class="a">[1] connection</span><span class="b">[1] ▸ connection</span></span></a>
-    <a href="#sec-setup"><span class="swap"><span class="a">[2] setup</span><span class="b">[2] ▸ setup</span></span></a>
+    <a href="#sec-devices"><span class="swap"><span class="a">[2] devices &amp; setup</span><span class="b">[2] ▸ devices &amp; setup</span></span></a>
     <a href="#sec-traffic"><span class="swap"><span class="a">[3] traffic</span><span class="b">[3] ▸ traffic</span></span></a>
-    <a href="#sec-key"><span class="swap"><span class="a">[4] access key</span><span class="b">[4] ▸ access key</span></span></a>
-    <a href="#sec-devices"><span class="swap"><span class="a">[5] devices</span><span class="b">[5] ▸ devices</span></span></a>
-    <a href="#sec-lan"><span class="swap"><span class="a">[6] home net</span><span class="b">[6] ▸ home net</span></span></a>
-    <a href="#sec-activity"><span class="swap"><span class="a">[7] activity</span><span class="b">[7] ▸ activity</span></span></a>
+    <a href="#sec-visitors"><span class="swap"><span class="a">[4] visitors</span><span class="b">[4] ▸ visitors</span></span></a>
+    <a href="#sec-lan"><span class="swap"><span class="a">[5] home net</span><span class="b">[5] ▸ home net</span></span></a>
+    <a href="#sec-activity"><span class="swap"><span class="a">[6] activity</span><span class="b">[6] ▸ activity</span></span></a>
   </nav>
 
   <section id="sec-connection" class="block hero off">
@@ -263,7 +279,7 @@
       </div>
       <div class="hero-side">
         <div class="stats">
-          <div class="stat hov"><b id="heroDevices">0</b><span class="cap swap"><span class="a">active devices</span><span class="b">unique visitor ips</span></span></div>
+          <div class="stat hov"><b id="heroDevices">0</b><span class="cap swap"><span class="a">active devices</span><span class="b">device profiles connected</span></span></div>
           <div class="stat hov"><b id="heroConns">0</b><span class="cap swap"><span class="a">active connections</span><span class="b">relayed tcp streams</span></span></div>
           <div class="stat hov"><b id="heroUptime">—</b><span class="cap swap"><span class="a">engine uptime</span><span class="b">since process start</span></span></div>
         </div>
@@ -280,34 +296,39 @@
 
   <div class="grid">
     <div class="col">
-      <section id="sec-setup" class="block">
+      <section id="sec-devices" class="block">
         <div class="block-bar hov">
-          <span><span class="idx">[2]</span><span class="ttl">phone setup</span></span>
+          <span><span class="idx">[2]</span><span class="ttl">devices &amp; setup</span></span>
           <span class="bar-right">
-            <span class="swap"><span class="a"><span class="tag" id="setupBadge">hidden</span></span><span class="b">kept off-screen until revealed</span></span>
+            <span class="swap"><span class="a"><span class="tag" id="deviceCountBadge">0 active</span></span><span class="b">each device has its own key and setup link</span></span>
           </span>
         </div>
         <div class="block-body">
-          <div id="setupHidden" class="locked">
-            <div class="locked-line">[ qr hidden ]</div>
-            <p>the qr code and setup link contain the access key — anyone who sees them can connect. reveal them only while scanning with sing-box for android.</p>
-            <button id="revealSetup" class="tbtn primary" type="button"><span class="swap"><span class="a">reveal qr &amp; link</span><span class="b">show secret for 60 s →</span></span></button>
+          <ul class="list device-list" id="deviceList"><li class="empty">loading devices…</li></ul>
+          <div class="add-device">
+            <input id="newDeviceName" type="text" maxlength="40" placeholder="new device name (e.g. tablet)" autocomplete="off" spellcheck="false">
+            <button id="addDevice" class="tbtn primary" type="button"><span class="swap"><span class="a">add device</span><span class="b">create key + qr</span></span></button>
           </div>
-
-          <div id="setupVisible" style="display:none" class="qr-wrap">
-            <div class="qr-box"><img id="qr" alt="QR code for sing-box import"></div>
-            <div class="setup-url">
-              <span class="v" id="setupUrl">—</span>
-              <button id="copySetup" class="tbtn" type="button"><span class="swap"><span class="a">copy</span><span class="b">copy link</span></span></button>
+          <div id="deviceReveal" class="reveal-panel" style="display:none">
+            <div class="reveal-head">
+              <span id="revealTitle">—</span>
+              <span class="tag on" id="revealBadge">revealed</span>
             </div>
-            <div class="note">in <b>sing-box for android</b>: dashboard → profiles → <b>+</b> → <b>scan qr code</b>, then start the vpn. or add a remote profile with the link above.</div>
-            <div class="setup-foot">
-              <span id="autoHideNote">auto-hides in 60 s</span>
-              <button id="hideSetup" class="tbtn" type="button"><span class="swap"><span class="a">hide now</span><span class="b">keep it hidden</span></span></button>
+            <div class="qr-wrap">
+              <div class="qr-box"><img id="qr" alt="QR code for sing-box import"></div>
+              <div class="setup-url">
+                <span class="v" id="revealUrl">—</span>
+                <button id="copyRevealUrl" class="tbtn" type="button"><span class="swap"><span class="a">copy</span><span class="b">copy link</span></span></button>
+              </div>
+              <div class="note">in <b>sing-box for android</b>: dashboard → profiles → <b>+</b> → <b>scan qr code</b>, then start the vpn. can't scan? copy the setup link and add it as a remote profile instead — it stays the same across restarts.</div>
+              <div class="setup-foot">
+                <span id="autoHideNote">auto-hides in 60 s</span>
+                <button id="hideSetup" class="tbtn" type="button"><span class="swap"><span class="a">hide now</span><span class="b">keep it hidden</span></span></button>
+              </div>
             </div>
           </div>
-
           <div id="setupInactive" style="display:none" class="note"></div>
+          <div class="note">every device gets its own access key, setup link and qr. <b>rotate</b> issues a new key for that device (refresh or re-import its profile); existing connections keep running until they close. <b>remove</b> stops that key from working for new connections; the last device cannot be removed.</div>
         </div>
       </section>
 
@@ -343,42 +364,22 @@
     </div>
 
     <div class="col">
-      <section id="sec-key" class="block">
+      <section id="sec-visitors" class="block">
         <div class="block-bar hov">
-          <span><span class="idx">[4]</span><span class="ttl">access key</span></span>
+          <span><span class="idx">[4]</span><span class="ttl">visitor networks</span></span>
           <span class="bar-right">
-            <span class="swap"><span class="a">shared secret</span><span class="b">rotate = new key, served profile re-rendered</span></span>
+            <span class="swap"><span class="a"><span class="tag" id="visitorCountBadge">0 active</span></span><span class="b">authenticated connections, grouped by network</span></span>
           </span>
         </div>
         <div class="block-body">
-          <div class="row">
-            <span class="k-label">key</span>
-            <span class="val key" id="accessKeyVal">••••••••••••••••</span>
-            <button id="toggleKey" class="tbtn" type="button"><span class="swap"><span class="a">show</span><span class="b">reveal key</span></span></button>
-            <button id="copyKey" class="tbtn" type="button"><span class="swap"><span class="a">copy</span><span class="b">copy key</span></span></button>
-            <button id="rotateKey" class="tbtn danger" type="button"><span class="swap"><span class="a">rotate</span><span class="b">generate new key</span></span></button>
-          </div>
-          <div class="note">shared between the phone profile and this pc. rotating changes the profile served at the setup link — refresh or re-import it on the phone. existing connections keep running until they close.</div>
-          <div id="rotateBanner" class="banner" style="margin:12px 0 0"></div>
-        </div>
-      </section>
-
-      <section id="sec-devices" class="block">
-        <div class="block-bar hov">
-          <span><span class="idx">[5]</span><span class="ttl">devices on the vpn</span></span>
-          <span class="bar-right">
-            <span class="swap"><span class="a"><span class="tag" id="deviceCountBadge">0 active</span></span><span class="b">counted by visitor ip · click a row to copy it</span></span>
-          </span>
-        </div>
-        <div class="block-body">
-          <ul class="list" id="devices"><li class="empty">no devices seen yet.</li></ul>
-          <div class="note">identified by the visitor's public ip as seen by the relay — two phones behind the same nat or carrier ip look like one device.</div>
+          <ul class="list" id="visitorNets"><li class="empty">no authenticated visitors yet.</li></ul>
+          <div class="note">public ip prefixes as reported by the relay (ipv4 /16, ipv6 /48) so carrier nat churn doesn't flood the list. only connections that passed a device handshake are counted; quiet networks drop off after 15 minutes.</div>
         </div>
       </section>
 
       <section id="sec-lan" class="block">
         <div class="block-bar hov">
-          <span><span class="idx">[6]</span><span class="ttl">home network</span></span>
+          <span><span class="idx">[5]</span><span class="ttl">home network</span></span>
           <span class="bar-right">
             <span class="swap"><span class="a">arp / neighbor cache</span><span class="b">read-only · no packets sent · click a row to copy its ip</span></span>
           </span>
@@ -394,7 +395,7 @@
 
       <section id="sec-activity" class="block">
         <div class="block-bar hov">
-          <span><span class="idx">[7]</span><span class="ttl">activity</span></span>
+          <span><span class="idx">[6]</span><span class="ttl">activity</span></span>
           <span class="bar-right">
             <span class="swap"><span class="a">last 200 events</span><span class="b">hover a row: time → kind</span></span>
           </span>
@@ -417,12 +418,13 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   let state = null;
-  let showKey = false;
-  let setupRevealed = false;
+  let revealedDeviceId = null;
   let setupHideAt = 0;
   let setupTick = 0;
   let busy = false;
   let lastActivitySignature = '';
+  let lastDevicesSignature = '';
+  let lastVisitorsSignature = '';
   let toastTimer = 0;
 
   function toast(message) {
@@ -565,19 +567,28 @@
     return wrap;
   }
 
-  function hideSetup() {
-    setupRevealed = false;
+  function clearReveal() {
+    revealedDeviceId = null;
     clearInterval(setupTick);
     setupTick = 0;
     $('qr').removeAttribute('src');
+  }
+
+  function hideSetup() {
+    clearReveal();
     render();
   }
 
-  function revealSetup() {
-    if (!state || !state.setup_url || !state.enabled) return;
-    setupRevealed = true;
+  function revealSetup(id) {
+    if (!state || !state.enabled) return;
+    const device = (state.devices || []).find((d) => d.id === id);
+    if (!device || !device.url) return;
+    revealedDeviceId = id;
     setupHideAt = Date.now() + 60000;
-    $('qr').src = '/api/qr.svg?t=' + Date.now();
+    $('qr').src = '/api/devices/' + encodeURIComponent(id) + '/qr.svg?t=' + Date.now();
+    $('revealTitle').textContent = device.name + ' — ' + device.profile;
+    $('revealUrl').textContent = device.url;
+    $('revealUrl').title = device.url;
     $('autoHideNote').textContent = 'auto-hides in 60 s';
     clearInterval(setupTick);
     setupTick = setInterval(() => {
@@ -656,25 +667,92 @@
     $('publicUrl').textContent = state.public_url || '—';
     $('publicUrl').title = state.public_url || '';
 
-    // phone setup: hidden unless explicitly revealed, and never while the vpn is off
-    if (setupRevealed && (!state.setup_url || !state.enabled)) {
-      setupRevealed = false;
-      clearInterval(setupTick);
-      setupTick = 0;
-      $('qr').removeAttribute('src');
+    // devices & setup
+    const devices = state.devices || [];
+    const revealed = devices.find((d) => d.id === revealedDeviceId);
+    if (revealedDeviceId && (!revealed || !revealed.url || !state.enabled)) clearReveal();
+    const showQr = !!(revealedDeviceId && revealed && revealed.url && state.enabled);
+    $('deviceReveal').style.display = showQr ? 'block' : 'none';
+    const hasAnySetup = devices.some((d) => !!d.url);
+    $('setupInactive').style.display = hasAnySetup ? 'none' : '';
+    if (!hasAnySetup) $('setupInactive').textContent = state.no_setup_reason || 'the phone setup link is not active in this run.';
+    const countBadge = $('deviceCountBadge');
+    countBadge.textContent = (state.active_devices || 0) + ' active / ' + devices.length;
+    countBadge.className = 'tag' + ((state.active_devices || 0) > 0 ? ' on' : '');
+
+    const deviceSig = JSON.stringify([busy, state.enabled, showQr, devices.map((d) => [
+      d.id, d.name, d.profile, d.url, d.active, d.total, d.last_seen, d.last_ip,
+    ])]);
+    if (deviceSig !== lastDevicesSignature) {
+      lastDevicesSignature = deviceSig;
+      const devicesList = $('deviceList');
+      devicesList.textContent = '';
+      if (devices.length === 0) {
+        devicesList.appendChild(el('li', 'empty', 'no devices configured.'));
+      } else {
+        for (const device of devices) {
+          const li = el('li', 'dev-row');
+          const main = el('div', 'dev-main');
+          main.appendChild(el('span', 'id', device.name));
+          main.appendChild(el('span', 'tag' + (device.active > 0 ? ' on' : ''), device.active > 0 ? device.active + ' active' : 'idle'));
+          main.appendChild(el('span', 'tag', device.total + ' total'));
+          if (device.last_ip) main.appendChild(el('span', 'tag mac', device.last_ip));
+          li.appendChild(main);
+
+          const actions = el('div', 'dev-actions');
+          const action = (label, title, name, cls) => {
+            const button = el('button', 'tbtn sm' + (cls ? ' ' + cls : ''));
+            button.type = 'button';
+            button.dataset.action = label;
+            button.dataset.id = device.id;
+            button.title = title;
+            button.disabled = busy || (label === 'qr' && (!device.url || !state.enabled));
+            button.appendChild(swapSpan(name[0], name[1]));
+            actions.appendChild(button);
+          };
+          action('qr', 'Show the QR code and setup link for this device', ['qr', 'show qr & link'], 'primary');
+          action('copy', 'Copy this device\'s setup link', ['url', 'copy setup link']);
+          action('rename', 'Rename this device', ['rename', 'change name']);
+          action('rotate', 'Issue a new access key for this device', ['rotate', 'new key'], 'danger');
+          action('remove', 'Remove this device profile', ['remove', 'delete'], 'danger');
+          li.appendChild(actions);
+
+          const meta = el('div', 'dev-meta');
+          meta.textContent = device.last_seen
+            ? 'profile ' + device.profile + ' · last seen ' + new Date(device.last_seen * 1000).toLocaleTimeString() + ' · ' + device.total + ' connection' + (device.total === 1 ? '' : 's')
+            : 'profile ' + device.profile + ' · never connected yet';
+          li.appendChild(meta);
+          devicesList.appendChild(li);
+        }
+      }
     }
-    const hasSetup = !!state.setup_url;
-    const showQr = hasSetup && setupRevealed && state.enabled;
-    $('setupHidden').style.display = hasSetup && !showQr ? '' : 'none';
-    $('setupVisible').style.display = showQr ? 'block' : 'none';
-    $('setupInactive').style.display = hasSetup ? 'none' : '';
-    if (!hasSetup) $('setupInactive').textContent = state.no_setup_reason || 'the phone setup link is not active in this run.';
-    const badge = $('setupBadge');
-    badge.textContent = !hasSetup ? 'unavailable' : (showQr ? 'revealed' : 'hidden');
-    badge.className = 'tag' + (showQr ? ' on' : '');
-    if (showQr) {
-      $('setupUrl').textContent = state.setup_url;
-      $('setupUrl').title = state.setup_url;
+
+    // visitor networks
+    const visitors = state.visitors || [];
+    const visitorBadge = $('visitorCountBadge');
+    const activeNetworks = visitors.filter((v) => v.active > 0).length;
+    visitorBadge.textContent = activeNetworks + ' active';
+    visitorBadge.className = 'tag' + (activeNetworks > 0 ? ' on' : '');
+    const visitorSig = JSON.stringify(visitors.map((v) => [v.network, v.active, v.total, v.last_seen]));
+    if (visitorSig !== lastVisitorsSignature) {
+      lastVisitorsSignature = visitorSig;
+      const list = $('visitorNets');
+      list.textContent = '';
+      if (visitors.length === 0) {
+        list.appendChild(el('li', 'empty', 'no authenticated visitors yet.'));
+      } else {
+        for (const net of visitors) {
+          const li = el('li', 'hov');
+          li.title = 'Click to copy ' + net.network;
+          li.appendChild(el('span', 'id', net.network));
+          li.appendChild(el('span', 'tag' + (net.active > 0 ? ' on' : ''), net.active + ' active'));
+          li.appendChild(el('span', 'tag', net.total + ' total'));
+          const meta = swapSpan('last seen ' + new Date(net.last_seen * 1000).toLocaleTimeString(), 'click to copy network', 'meta');
+          li.appendChild(meta);
+          li.addEventListener('click', () => copyText(net.network, 'Network'));
+          list.appendChild(li);
+        }
+      }
     }
 
     // traffic
@@ -695,46 +773,6 @@
       { key: 'devices', color: '#c4b5fd' },
     ], { height: 110, format: (v) => String(Math.round(v)), minMax: 4 });
     $('connMax').textContent = 'peak ' + Math.round(connPeak);
-
-    // devices on the vpn
-    const devicesList = $('devices');
-    devicesList.textContent = '';
-    const devices = state.devices || [];
-    const countBadge = $('deviceCountBadge');
-    countBadge.textContent = (state.active_devices || 0) + ' active';
-    countBadge.className = 'tag' + ((state.active_devices || 0) > 0 ? ' on' : '');
-    if (devices.length === 0) {
-      devicesList.appendChild(el('li', 'empty', 'no devices seen yet.'));
-    } else {
-      for (const device of devices) {
-        const li = el('li', 'hov');
-        li.title = 'Click to copy ' + device.device;
-        li.appendChild(el('span', 'id', device.device));
-        li.appendChild(el('span', 'tag' + (device.active > 0 ? ' on' : ''), device.active + ' active'));
-        li.appendChild(el('span', 'tag', device.total + ' total'));
-        const meta = swapSpan('last seen ' + new Date(device.last_seen * 1000).toLocaleTimeString(), 'click to copy ip', 'meta');
-        li.appendChild(meta);
-        li.addEventListener('click', () => copyText(device.device, 'IP'));
-        devicesList.appendChild(li);
-      }
-    }
-
-    // access key
-    const keyEl = $('accessKeyVal');
-    const key = state.access_key;
-    if (!key) {
-      keyEl.textContent = 'not available (hash only)';
-      $('toggleKey').disabled = true;
-      $('copyKey').disabled = true;
-      $('rotateKey').disabled = true;
-    } else {
-      keyEl.textContent = showKey ? key : '•'.repeat(Math.min(key.length, 32));
-      $('toggleKey').disabled = false;
-      $('copyKey').disabled = false;
-      $('rotateKey').disabled = busy;
-      if (showKey) setSwap('toggleKey', 'hide', 'mask key');
-      else setSwap('toggleKey', 'show', 'reveal key');
-    }
 
     // activity
     const signature = JSON.stringify(state.activity || []);
@@ -785,13 +823,7 @@
         toast('could not switch the vpn: ' + (data && data.error ? data.error : 'HTTP ' + res.status));
       } else {
         state = data;
-        if (!target) {
-          showKey = false;
-          setupRevealed = false;
-          clearInterval(setupTick);
-          setupTick = 0;
-          $('qr').removeAttribute('src');
-        }
+        if (!target) clearReveal();
         toast(target ? 'vpn turned on' : 'vpn turned off');
       }
     } catch (e) {
@@ -802,30 +834,98 @@
     }
   }
 
-  async function rotateKey() {
-    if (!confirm('generate a new access key?\n\nthe phone profile will need a refresh or re-scan before new connections can use it.')) return;
+  async function postJson(path, body) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-OxideTunnel': '1' },
+      body: JSON.stringify(body || {}),
+      cache: 'no-store',
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) throw new Error(data && data.error ? data.error : 'HTTP ' + res.status);
+    return data;
+  }
+
+  async function deviceAction(action, id) {
+    const device = (state && state.devices || []).find((d) => d.id === id);
+    if (!device || busy) return;
+    if (action === 'qr') {
+      if (revealedDeviceId === id) hideSetup();
+      else revealSetup(id);
+      return;
+    }
+    if (action === 'copy') {
+      copyText(device.url, 'setup link for ' + device.name);
+      return;
+    }
+    if (action === 'rename') {
+      const name = prompt('Rename device', device.name);
+      if (name === null || !name.trim() || name.trim() === device.name) return;
+      busy = true;
+      render();
+      try {
+        state = await postJson('/api/devices/rename', { id, name: name.trim() });
+        toast('renamed to ' + name.trim());
+      } catch (e) {
+        toast('rename failed: ' + e.message);
+      } finally {
+        busy = false;
+        render();
+      }
+      return;
+    }
+    if (action === 'rotate') {
+      if (!confirm('issue a new access key for "' + device.name + '"?\n\nits profile must be refreshed or re-imported before new connections work. existing connections stay open until they close.')) return;
+      busy = true;
+      render();
+      try {
+        state = await postJson('/api/devices/rotate', { id });
+        toast('new key generated for ' + device.name);
+      } catch (e) {
+        toast('key rotation failed: ' + e.message);
+      } finally {
+        busy = false;
+        render();
+      }
+      return;
+    }
+    if (action === 'remove') {
+      if (!confirm('remove device "' + device.name + '"?\n\nits access key stops working for new connections. existing connections stay open until they close.')) return;
+      busy = true;
+      render();
+      try {
+        state = await postJson('/api/devices/remove', { id });
+        if (revealedDeviceId === id) clearReveal();
+        toast('removed ' + device.name);
+      } catch (e) {
+        toast('could not remove: ' + e.message);
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+  }
+
+  async function addDevice() {
+    if (!state || busy) return;
+    const input = $('newDeviceName');
+    const name = input.value.trim();
+    if (!name) {
+      input.focus();
+      toast('type a device name first');
+      return;
+    }
     busy = true;
     render();
     try {
-      const res = await fetch('/api/rotate-password', {
-        method: 'POST', headers: { 'X-OxideTunnel': '1' }, cache: 'no-store',
-      });
-      const data = await res.json();
-      const banner = $('rotateBanner');
-      if (!res.ok) {
-        banner.textContent = 'could not rotate: ' + (data && data.error ? data.error : 'HTTP ' + res.status);
-        banner.classList.add('show');
-        toast('key rotation failed');
-      } else {
-        state = data;
-        showKey = true;
-        render();
-        banner.textContent = 'access key rotated. refresh or re-import the profile on the phone so it uses the new key.';
-        banner.classList.add('show');
-        toast('new access key generated');
-      }
+      state = await postJson('/api/devices', { name });
+      input.value = '';
+      const added = (state.devices || []).find((d) => d.name.toLowerCase() === name.toLowerCase());
+      toast('device "' + name + '" added');
+      if (added && added.url && state.enabled) revealSetup(added.id);
     } catch (e) {
-      toast('key rotation failed');
+      toast('could not add device: ' + e.message);
     } finally {
       busy = false;
       render();
@@ -833,14 +933,25 @@
   }
 
   $('powerBtn').addEventListener('click', toggleVpn);
-  $('revealSetup').addEventListener('click', revealSetup);
   $('hideSetup').addEventListener('click', hideSetup);
-  $('copySetup').addEventListener('click', () => copyText(state && state.setup_url, 'setup link'));
+  $('copyRevealUrl').addEventListener('click', () => {
+    const device = (state && state.devices || []).find((d) => d.id === revealedDeviceId);
+    copyText(device && device.url, 'setup link');
+  });
   $('copyPublic').addEventListener('click', () => copyText(state && state.public_url, 'public url'));
-  $('copyKey').addEventListener('click', () => copyText(state && state.access_key, 'access key'));
-  $('toggleKey').addEventListener('click', () => { showKey = !showKey; render(); });
-  $('rotateKey').addEventListener('click', rotateKey);
   $('refreshLan').addEventListener('click', refreshLan);
+  $('addDevice').addEventListener('click', addDevice);
+  $('newDeviceName').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      addDevice();
+    }
+  });
+  $('deviceList').addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-action]');
+    if (!button || button.disabled) return;
+    deviceAction(button.dataset.action, button.dataset.id);
+  });
 
   document.addEventListener('keydown', (event) => {
     if (event.code !== 'Space' || event.repeat) return;

@@ -240,7 +240,7 @@ if [[ -n "$UI_PASSWORD" ]]; then
   fi
 fi
 echo
-echo "  dashboard   on/off switch, QR hidden until revealed, key rotate, traffic graphs, devices, activity"
+echo "  dashboard   on/off switch, per-device keys/QR/setup links, traffic graphs, visitor networks, LAN devices, activity"
 echo "  config      $ENV_FILE   (edit, then: sudo systemctl restart oxidetunnel)"
 echo "  logs        journalctl -u oxidetunnel -f"
 echo "  update      git pull && sudo ./packaging/ubuntu/install.sh   (keeps env + tunnel identity)"

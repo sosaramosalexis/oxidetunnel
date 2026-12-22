@@ -116,15 +116,36 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Reads and validates the Trojan handshake, leaving the stream positioned at
 /// the start of the payload.
+#[cfg(test)]
 pub async fn read_handshake<R>(reader: &mut R, expected_key: &[u8; KEY_LEN]) -> Result<Request, Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let (request, _) = read_handshake_any(reader, std::slice::from_ref(expected_key)).await?;
+    Ok(request)
+}
+
+/// Like `read_handshake`, but accepts any of several device keys and also
+/// returns the index of the key that matched (so the caller can attribute the
+/// connection to a device profile). Every key is compared in constant time.
+pub async fn read_handshake_any<R>(
+    reader: &mut R,
+    expected_keys: &[[u8; KEY_LEN]],
+) -> Result<(Request, usize), Error>
 where
     R: AsyncRead + Unpin,
 {
     let mut key = [0u8; KEY_LEN];
     reader.read_exact(&mut key).await?;
-    if !constant_time_eq(&key, expected_key) {
-        return Err(Error::BadKey);
+    let mut matched = None;
+    for (index, expected_key) in expected_keys.iter().enumerate() {
+        if constant_time_eq(&key, expected_key) {
+            matched = Some(index);
+        }
     }
+    let Some(index) = matched else {
+        return Err(Error::BadKey);
+    };
     read_crlf(reader).await?;
 
     let command = reader.read_u8().await?;
@@ -153,7 +174,7 @@ where
     let port = reader.read_u16().await?;
     read_crlf(reader).await?;
 
-    Ok(Request { command, host, port })
+    Ok((Request { command, host, port }, index))
 }
 
 async fn read_crlf<R>(reader: &mut R) -> Result<(), Error>
@@ -266,6 +287,24 @@ mod tests {
         wrong[0] = b'f';
         let error = parse(bytes, &wrong).await.unwrap_err();
         assert!(matches!(error, Error::BadKey));
+    }
+
+    #[tokio::test]
+    async fn selects_the_matching_device_key() {
+        let bytes = request_bytes(CMD_TCP, ATYP_DOMAIN, b"\x0bexample.com", 443);
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let feeder = tokio::spawn(async move {
+            let _ = writer.write_all(&bytes).await;
+            std::future::pending::<()>().await;
+        });
+        let other = password_key("some other device");
+        let (request, index) = read_handshake_any(&mut reader, &[other, KEY])
+            .await
+            .unwrap();
+        feeder.abort();
+        assert_eq!(index, 1);
+        assert_eq!(request.host, "example.com");
+        assert_eq!(request.port, 443);
     }
 
     #[tokio::test]

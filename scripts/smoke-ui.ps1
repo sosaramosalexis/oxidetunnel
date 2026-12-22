@@ -86,6 +86,8 @@ try {
     if ($status.bridge -ne 'local-only') { throw "unexpected bridge state '$($status.bridge)'" }
     if ($status.name -ne 'vpn') { throw "status does not report the default profile name (got '$($status.name)')" }
     if ($status.access_key -ne $password) { throw 'status does not report the configured access key' }
+    if ($status.devices.Count -ne 1) { throw 'local-only mode should start with one device profile' }
+    if ($status.devices[0].access_key -ne $password) { throw 'the first device should carry the configured access key' }
     $lan = Invoke-RestMethod -Uri "$base/api/lan" -TimeoutSec 10
     if ($null -eq $lan.devices) { throw '/api/lan did not return a devices array' }
     Write-Host "PASS: /api/lan returns $($lan.count) neighbor device(s)"
@@ -93,27 +95,46 @@ try {
     Write-Host 'PASS: status reports local-only mode and the configured password'
 
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/api/qr.svg" -TimeoutSec 5 | Out-Null
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/api/devices/missing/qr.svg" -TimeoutSec 5 | Out-Null
         throw 'qr.svg should be 404 without a setup link'
     } catch {
         if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404) { throw }
-        Write-Host 'PASS: /api/qr.svg is 404 without an active setup link'
+        Write-Host 'PASS: per-device qr.svg is 404 without an active setup link'
     }
 
     try {
-        Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/api/rotate-password" -TimeoutSec 5 | Out-Null
+        Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/api/devices" -ContentType 'application/json' -Body '{"name":"tablet"}' -TimeoutSec 5 | Out-Null
+        throw 'device changes without X-OxideTunnel header should be rejected'
+    } catch {
+        if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403) { throw }
+        Write-Host 'PASS: device changes without the X-OxideTunnel header are rejected (403)'
+    }
+
+    $withDevice = Invoke-RestMethod -Method Post -Uri "$base/api/devices" -Headers @{ 'X-OxideTunnel' = '1' } -ContentType 'application/json' -Body '{"name":"tablet"}' -TimeoutSec 5
+    if ($withDevice.devices.Count -ne 2) { throw 'adding a device did not add a second profile' }
+    $tablet = $withDevice.devices | Where-Object { $_.name -eq 'tablet' }
+    if (-not $tablet -or $tablet.access_key.Length -ne 32 -or $tablet.access_key -eq $password) {
+        throw 'new device did not get its own 32-character access key'
+    }
+    Write-Host 'PASS: adding a device creates an independent 32-character access key'
+
+    try {
+        Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/api/devices/rotate" -ContentType 'application/json' -Body "{`"id`":`"$($tablet.id)`"}" -TimeoutSec 5 | Out-Null
         throw 'rotation without X-OxideTunnel header should be rejected'
     } catch {
         if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403) { throw }
         Write-Host 'PASS: rotation without the X-OxideTunnel header is rejected (403)'
     }
 
-    $rotated = Invoke-RestMethod -Method Post -Uri "$base/api/rotate-password" -Headers @{ 'X-OxideTunnel' = '1' } -TimeoutSec 5
-    if ($rotated.access_key.Length -ne 32 -or $rotated.access_key -eq $password) { throw 'rotation did not produce a new 32-character access key' }
-    Write-Host 'PASS: rotation returns a new 32-character access key'
+    $rotated = Invoke-RestMethod -Method Post -Uri "$base/api/devices/rotate" -Headers @{ 'X-OxideTunnel' = '1' } -ContentType 'application/json' -Body "{`"id`":`"$($tablet.id)`"}" -TimeoutSec 5
+    $rotatedTablet = $rotated.devices | Where-Object { $_.id -eq $tablet.id }
+    if (-not $rotatedTablet -or $rotatedTablet.access_key.Length -ne 32 -or $rotatedTablet.access_key -eq $tablet.access_key) { throw 'rotation did not produce a new 32-character access key' }
+    $primary = $rotated.devices | Where-Object { $_.id -ne $tablet.id }
+    if ($primary.access_key -ne $password) { throw 'rotating one device changed another device key' }
+    Write-Host 'PASS: rotating one device replaces only its own access key'
 
-    $oldKey = (& $exe --hash-password $password).Trim()
-    $newKey = (& $exe --hash-password $rotated.access_key).Trim()
+    $oldKey = (& $exe --hash-password $tablet.access_key).Trim()
+    $newKey = (& $exe --hash-password $rotatedTablet.access_key).Trim()
     $ok = Invoke-Exit $newKey 'hello-after-rotation'
     if ($ok -ne 'hello-after-rotation') { throw "new access key did not authenticate: got '$ok'" }
     Write-Host 'PASS: new access key authenticates new connections'

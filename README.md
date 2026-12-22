@@ -19,8 +19,8 @@ phone (sing-box VPN) ──TLS──▶ OpenTunnel relay ──▶ oxidetunnel o
 
 ![OxideTunnel dashboard, VPN switched off](assets/screenshots/dashboard-off.png)
 
-<sub>The real dashboard rendered with demo data (hostname, IPs and MACs are examples). The QR
-code stays hidden until you reveal it; the access key is masked.</sub>
+<sub>The real dashboard rendered with demo data (hostname, IPs and MACs are examples). Per-device
+QR codes stay hidden until you reveal one.</sub>
 
 ## What it does
 
@@ -30,13 +30,13 @@ code stays hidden until you reveal it; the access key is masked.</sub>
   including LAN IPs and services bound to `127.0.0.1` on that machine.
 - **One-command identity** — OxideTunnel embeds the OpenTunnel client: it creates its own
   tunnel and certificate on first run and reconnects automatically.
-- **Phone setup by QR** — the dashboard serves the sing-box profile and shows a QR code
-  (hidden until you press *Reveal*, auto-hides after 60 s).
+- **Phone setup by QR or link** — every named device gets its own access key, setup URL and
+  QR code for the sing-box profile (hidden until you press *QR*, auto-hides after 60 s).
 - **On/off switch** — turn the VPN on or off from the dashboard, the Windows taskbar tray
   button, or the local API; off unclaims the route and cuts active connections.
-- **Dashboard** — tunnel status, active devices, live traffic and connection graphs, LAN
-  devices (ARP/neighbor cache), access-key rotation, activity log. Terminal-style UI with
-  hover-reactive labels.
+- **Dashboard** — tunnel status, named devices with real active connection counts, visitor
+  networks grouped by IP prefix, live traffic and connection graphs, LAN devices
+  (ARP/neighbor cache), per-device key rotation, activity log. Terminal-style UI.
 - **TCP only** — no UDP (QUIC/HTTP3 falls back to TCP; games/VoIP over UDP won't work).
 
 ## Built on / runs on
@@ -112,12 +112,17 @@ From a clone: `sudo ./packaging/ubuntu/install.sh [--name home] [--ui ADDR] [--u
 
 1. Install **sing-box for Android** (SFA) — Play Store, F-Droid, or GitHub releases.
 2. Open the OxideTunnel dashboard (app window, browser, or SSH tunnel). Under
-   **[2] phone setup** press **reveal qr & link**.
+   **[2] devices & setup**, press **qr** next to a device (the existing install's first device
+   keeps its current setup link).
 3. In sing-box: **Dashboard → Profiles → + → Scan QR code** — it adds a Remote profile named
-   after your `--name` label. Start the VPN and allow the VPN permission.
+   after the device. Start the VPN and allow the VPN permission. Can't scan? Press **url** to
+   copy the same setup link and add it as a Remote profile instead.
 
-The tunnel URL and access key are secrets: keep the QR and setup link private, and rotate the
-access key from the dashboard (**[4] access key → rotate**) if it leaks.
+Add more devices with the **new device name** field — each gets an independent access key,
+setup URL and QR, and the dashboard shows which named device is connected. The setup URLs and
+access keys are secrets: keep them private. Use **rotate** to replace a device's key (refresh
+or re-import that device's Remote profile) and **remove** to revoke it for new connections.
+Existing connections stay open until they close.
 
 ## Built from source
 
