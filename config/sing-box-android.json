@@ -64,6 +64,14 @@
         "action": "hijack-dns"
       },
       {
+        "ip_version": 6,
+        "action": "reject"
+      },
+      {
+        "network": "udp",
+        "action": "reject"
+      },
+      {
         "protocol": "quic",
         "action": "reject"
       }

@@ -707,7 +707,10 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
                 let setup_host = format!("{setup_route}.{}", identity.hostname);
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
                 let setup_port = listener.local_addr()?.port();
-                let token = random_token()?;
+                // The setup token is persisted in the tunnel identity folder so
+                // the QR / setup URL stays the same across restarts: sing-box's
+                // Remote profile keeps refreshing and picks up updated profiles.
+                let token = load_or_create_setup_token(&data_root.join(&options.profile).join("setup-token"))?;
                 let body = Arc::new(render_singbox_config(&public_host, password)?.into_bytes());
                 routes.insert(setup_route, Route::new(format!("127.0.0.1:{setup_port}")));
                 let url = format!("https://{setup_host}/{token}");
@@ -1660,12 +1663,35 @@ fn write_singbox_config(path: &Path, host: &str, password: &str) -> Result<(), A
     Ok(())
 }
 
-/// 128-bit random token for the per-run setup URL (it protects the profile,
-/// which contains the access key).
+/// 128-bit random token for the setup URL (it protects the profile, which
+/// contains the access key).
 fn random_token() -> Result<String, AnyError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| format!("cannot generate a setup token: {error}"))?;
     Ok(hex::encode(bytes))
+}
+
+/// Reads the persisted setup token (32 hex characters), or generates and stores
+/// a new one. Keeping it stable across restarts means the phone's Remote profile
+/// keeps refreshing from the same URL and receives updated sing-box profiles.
+fn load_or_create_setup_token(path: &Path) -> Result<String, AnyError> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(trimmed.to_ascii_lowercase());
+        }
+    }
+    let token = random_token()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, &token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(token)
 }
 
 /// 32-character password from a 64-symbol alphabet (each random byte selects one
@@ -1771,6 +1797,25 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&filled).unwrap();
         assert_eq!(value["outbounds"][0]["server"], "vpn.abc.opentunnel.xyz");
         assert_eq!(value["outbounds"][0]["password"], "p\"a\\ss");
+    }
+
+    #[test]
+    fn singbox_template_rejects_ipv6_and_udp_after_dns_hijack() {
+        // The exit host has no IPv6 route and OpenTunnel carries TCP only, so
+        // the phone profile must reject IPv6 destinations and non-DNS UDP
+        // immediately (apps then fall back to IPv4/TCP without stalling).
+        let value: serde_json::Value = serde_json::from_str(SINGBOX_TEMPLATE).unwrap();
+        let rules = value["route"]["rules"].as_array().expect("route rules");
+        let position = |predicate: &dyn Fn(&serde_json::Value) -> bool| rules.iter().position(|rule| predicate(rule));
+        let sniff = position(&|r| r["action"] == "sniff").expect("sniff rule");
+        let hijack = position(&|r| r["protocol"] == "dns" && r["action"] == "hijack-dns").expect("hijack-dns rule");
+        let reject_v6 = position(&|r| r["ip_version"] == 6 && r["action"] == "reject").expect("reject IPv6 rule");
+        let reject_udp = position(&|r| r["network"] == "udp" && r["action"] == "reject").expect("reject UDP rule");
+        assert!(sniff < hijack, "sniff must run before hijack-dns");
+        assert!(hijack < reject_v6 && hijack < reject_udp, "DNS hijack must run before the reject rules so DNS keeps working");
+        assert_eq!(value["route"]["final"], "proxy");
+        assert_eq!(value["dns"]["strategy"], "ipv4_only");
+        assert_eq!(value["outbounds"][0]["network"], "tcp");
     }
 
     #[test]
@@ -1948,6 +1993,24 @@ mod tests {
         assert_eq!(first.len(), 32);
         assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn persisted_setup_token_is_stable_and_repaired() {
+        let dir = std::env::temp_dir().join(format!("oxidetunnel-token-test-{}", std::process::id()));
+        let path = dir.join("setup-token");
+        let _ = fs::remove_file(&path);
+        let first = load_or_create_setup_token(&path).unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        let second = load_or_create_setup_token(&path).unwrap();
+        assert_eq!(first, second, "token must stay the same across restarts");
+        // A corrupted or truncated token file is replaced.
+        fs::write(&path, "not-a-token").unwrap();
+        let repaired = load_or_create_setup_token(&path).unwrap();
+        assert_eq!(repaired.len(), 32);
+        assert!(repaired.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

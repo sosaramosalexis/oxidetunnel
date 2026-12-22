@@ -54,7 +54,7 @@ code stays hidden until you reveal it; the access key is masked.</sub>
 
 ## Install — Windows
 
-Download **`oxidetunnel-setup-0.2.0.exe`** from the
+Download **`oxidetunnel-setup-0.2.1.exe`** from the
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest) and run it
 (no Rust needed). If SmartScreen warns about an unknown publisher, choose
 *More info → Run anyway* — the installer is unsigned.
