@@ -92,16 +92,20 @@ Common options (anything after `--` is passed to `install.sh`):
 # phone profile / dashboard label "home"
 curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home
 
-# also serve the dashboard on the LAN (0.0.0.0:8787); a login password is generated and printed
-curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home --ui 0.0.0.0:8787
+# also serve the dashboard on the LAN at 0.0.0.0:8787; a login password is generated,
+# printed, and the UFW port is opened when UFW is active
+curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home --lan
 ```
 
-From a clone: `sudo ./packaging/ubuntu/install.sh [--name home] [--ui ADDR] [--ui-password PW] [--route NAME] [--password KEY] [--reset-config]`.
+From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui ADDR] [--ui-password PW] [--route NAME] [--password KEY] [--reset-config]`.
 
 - By default the dashboard listens on `127.0.0.1:8787` only; open it through an SSH tunnel:
   `ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>` then `http://127.0.0.1:8787/`.
-  A non-loopback `--ui` requires (or generates) a dashboard login password; allow the port in
-  your firewall.
+- For access from another device on the LAN, re-run the installer with `--lan` (or
+  `--ui 0.0.0.0:8787`). It generates/keeps a dashboard login password, opens the UFW port
+  when UFW is active, and prints the LAN URL. Use this only on a trusted network: the
+  dashboard is plain HTTP, so put it behind a VPN/TLS reverse proxy if it is reachable from
+  the internet, and allow the port in any cloud firewall/security group as well.
 - Config: `/etc/oxidetunnel/oxidetunnel.env` · logs: `journalctl -u oxidetunnel -f` ·
   restart: `sudo systemctl restart oxidetunnel` · remove:
   `sudo ./packaging/ubuntu/uninstall.sh [--purge]`.

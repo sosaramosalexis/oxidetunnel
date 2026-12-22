@@ -3,6 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash
 #   curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home
+#   curl -fsSL .../get.sh | sudo bash -s -- --lan   (dashboard on the LAN, UFW opened if active)
 #
 # Downloads the project source from GitHub into a temporary directory and runs
 # packaging/ubuntu/install.sh from it (which installs Rust if needed, builds the

@@ -8,6 +8,8 @@
 #                         (written as OXIDETUNNEL_NAME; default: the route label)
 #   --route <NAME>        route label: https://<route>.<tunnel-id>.opentunnel.xyz
 #   --password <KEY>      access key for the phone profile (random on first install)
+#   --lan                 serve the dashboard on the LAN at 0.0.0.0:8787
+#                         (generates a login password; opens the UFW port if UFW is active)
 #   --ui <ADDR>           dashboard address (default 127.0.0.1:8787); use
 #                         0.0.0.0:8787 to also serve it on the LAN
 #   --ui-password <PW>    dashboard login password (HTTP Basic, any username).
@@ -23,8 +25,9 @@
 #   5. creates /etc/oxidetunnel/oxidetunnel.env (kept on re-run; flags override single keys)
 #   6. installs and starts oxidetunnel.service (enabled at boot, restarts on failure)
 #
-# The dashboard is loopback-only by default; reach it through an SSH tunnel:
-#   ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>   then http://127.0.0.1:8787/
+# The dashboard is loopback-only by default (reach it through an SSH tunnel:
+#   ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>   then http://127.0.0.1:8787/).
+# To open it on the LAN instead, pass --lan (or --ui 0.0.0.0:8787).
 set -euo pipefail
 
 usage() {
@@ -43,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --name) NAME_ARG="${2:-}"; shift 2 ;;
     --route) ROUTE_ARG="${2:-}"; shift 2 ;;
     --password) PASSWORD_ARG="${2:-}"; shift 2 ;;
+    --lan|--ui-lan) UI_ARG="0.0.0.0:8787"; shift ;;
     --ui) UI_ARG="${2:-}"; shift 2 ;;
     --ui-password) UI_PASSWORD_ARG="${2:-}"; shift 2 ;;
     --reset-config) RESET_CONFIG=1; shift ;;
@@ -152,6 +156,21 @@ if [[ $IS_LOOPBACK -eq 0 && -z "$UI_PASSWORD" ]]; then
   UI_PASSWORD_IS_NEW=1
 fi
 
+# When the dashboard is exposed beyond loopback, open the port in UFW if it is
+# active (and tell the user what to do for other firewalls / cloud groups).
+UFW_STATE="none"
+if [[ $IS_LOOPBACK -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
+  if LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if ufw allow "$UI_PORT/tcp" >/dev/null 2>&1; then
+      UFW_STATE="opened"
+    else
+      UFW_STATE="failed"
+    fi
+  else
+    UFW_STATE="inactive"
+  fi
+fi
+
 if [[ ! -f "$ENV_FILE" || $RESET_CONFIG -eq 1 ]]; then
   echo "==> Writing $ENV_FILE (random access key)"
 else
@@ -163,7 +182,7 @@ install -d -m 0750 -g "$SERVICE_USER" "$CONFIG_DIR"
 # OxideTunnel service configuration (systemd EnvironmentFile; keep this file private).
 # Written by packaging/ubuntu/install.sh. After editing: sudo systemctl restart oxidetunnel
 
-# Access key shared between the phone profile and this server.
+# Access key for the first device profile (more devices are added in the dashboard).
 OXIDETUNNEL_ACCESS_KEY=$ACCESS_KEY
 
 # Phone profile / dashboard label (e.g. home, work) and route label.
@@ -228,9 +247,26 @@ echo "  [profile]   $NAME  (phone profile name from the QR code)"
 if [[ $IS_LOOPBACK -eq 1 ]]; then
   echo "  [dashboard] http://$UI/  on the server's loopback only"
   echo "              ssh -L $UI:$UI <user>@<this-server>   then open http://$UI/"
+  echo "              LAN access: re-run with --lan (binds 0.0.0.0:8787, password-protected)"
 else
-  echo "  [dashboard] http://<this-server>:$UI_PORT/  (listening on $UI)"
-  echo "              allow it in the firewall, e.g.: sudo ufw allow $UI_PORT/tcp"
+  LAN_IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -vE '^127\.|^::1$|^$' | head -n 1 || true)"
+  URL_HOST="${LAN_IP:-<this-server>}"
+  if [[ "$URL_HOST" == *:* ]]; then URL_HOST="[$URL_HOST]"; fi
+  echo "  [dashboard] http://$URL_HOST:$UI_PORT/  (listening on $UI)"
+  case "$UFW_STATE" in
+    opened)
+      echo "  [firewall]  ufw: allowed $UI_PORT/tcp"
+      ;;
+    inactive)
+      echo "  [firewall]  ufw is inactive; if you enable it later: sudo ufw allow $UI_PORT/tcp"
+      ;;
+    failed)
+      echo "  [firewall]  could not add the ufw rule; run: sudo ufw allow $UI_PORT/tcp"
+      ;;
+    *)
+      echo "  [firewall]  if the page is blocked, allow $UI_PORT/tcp in your firewall or cloud security group"
+      ;;
+  esac
 fi
 if [[ -n "$UI_PASSWORD" ]]; then
   if [[ $UI_PASSWORD_IS_NEW -eq 1 ]]; then
@@ -247,5 +283,5 @@ echo "  update      git pull && sudo ./packaging/ubuntu/install.sh   (keeps env 
 echo "  remove      sudo ./packaging/ubuntu/uninstall.sh [--purge]"
 echo
 echo "  phone       sing-box for Android: Dashboard -> Profiles -> + -> Scan QR code"
-echo "              (reveal the QR under [2] phone setup on the dashboard, then start the VPN)"
+echo "              (reveal the QR under [2] devices & setup on the dashboard, then start the VPN)"
 echo
