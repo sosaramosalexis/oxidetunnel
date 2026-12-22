@@ -85,7 +85,7 @@ For a normal Ubuntu/Debian desktop (no Rust needed). Download
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
 
 ```bash
-sudo apt install ./oxidetunnel_0.3.1_amd64.deb
+sudo apt install ./oxidetunnel_0.3.2_amd64.deb
 ```
 
 (or double-click it in *Files*). The package:
@@ -167,7 +167,8 @@ Add more devices with the **new device name** field — each gets an independent
 setup URL and QR, and the dashboard shows which named device is connected. The setup URLs and
 access keys are secrets: keep them private. Use **rotate** to replace a device's key (refresh
 or re-import that device's Remote profile) and **remove** to revoke it for new connections.
-Existing connections stay open until they close.
+Existing connections stay open until they close. You can remove the last device too — the
+list is then empty until you add a new device, which gets a fresh setup link and QR.
 
 ## Built from source
 

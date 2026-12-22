@@ -328,7 +328,7 @@
             </div>
           </div>
           <div id="setupInactive" style="display:none" class="note"></div>
-          <div class="note">every device gets its own access key, setup link and qr. <b>rotate</b> issues a new key for that device (refresh or re-import its profile); existing connections keep running until they close. <b>remove</b> stops that key from working for new connections; the last device cannot be removed.</div>
+          <div class="note">every device gets its own access key, setup link and qr. <b>rotate</b> issues a new key for that device (refresh or re-import its profile); existing connections keep running until they close. <b>remove</b> stops that key from working for new connections. You can remove the last device too; add a new one to get a fresh setup link and qr.</div>
         </div>
       </section>
 
@@ -675,7 +675,7 @@
     $('deviceReveal').style.display = showQr ? 'block' : 'none';
     const hasAnySetup = devices.some((d) => !!d.url);
     $('setupInactive').style.display = hasAnySetup ? 'none' : '';
-    if (!hasAnySetup) $('setupInactive').textContent = state.no_setup_reason || 'the phone setup link is not active in this run.';
+    if (!hasAnySetup) $('setupInactive').textContent = state.no_setup_reason || (devices.length === 0 ? 'no devices yet. add a device to create its setup link and qr.' : 'the phone setup link is not active in this run.');
     const countBadge = $('deviceCountBadge');
     countBadge.textContent = (state.active_devices || 0) + ' active / ' + devices.length;
     countBadge.className = 'tag' + ((state.active_devices || 0) > 0 ? ' on' : '');

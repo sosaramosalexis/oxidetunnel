@@ -557,15 +557,10 @@ impl AppState {
     }
 
     fn remove_device(&self, id: &str) -> Result<(), String> {
-        {
-            let profiles = read_lock(&self.profiles);
-            if !profiles.iter().any(|device| device.id == id) {
-                return Err("no such device".into());
-            }
-            if profiles.len() <= 1 {
-                return Err("cannot remove the last device".into());
-            }
-        }
+        // The last device can be removed too: the dashboard then shows an
+        // empty list until a new device (with a fresh key and setup QR) is
+        // added. The saved file stays in place so a restart does not silently
+        // recreate the old primary device.
         let removed = {
             let mut profiles = write_lock(&self.profiles);
             let Some(index) = profiles.iter().position(|device| device.id == id) else {
@@ -1008,7 +1003,13 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
     let profile_dir = data_root.join(&options.profile);
     let profiles_path = profile_dir.join("devices.json");
     let mut profiles = load_devices(&profiles_path);
-    if profiles.is_empty() {
+    // A devices.json that exists and explicitly lists zero devices means the
+    // user removed them all; do not resurrect the old primary on restart.
+    let explicitly_empty = fs::read_to_string(&profiles_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<DevicesFile>(&text).ok())
+        .is_some_and(|file| file.devices.is_empty());
+    if profiles.is_empty() && !explicitly_empty {
         let token = if setup_base.is_some() {
             Some(load_or_create_setup_token(&profile_dir.join("setup-token"))?)
         } else {
@@ -2710,10 +2711,21 @@ mod tests {
         assert_eq!(pixel.name, "pixel");
         assert!(pixel.password.is_some());
         assert_ne!(pixel.handshake_key(), added.handshake_key());
-        // Removing one device works; the last one is protected.
+        // Removing one device works, and the last device can be removed too.
         state.remove_device(&added.id).unwrap();
         assert_eq!(read_lock(&state.profiles).len(), 1);
+        state.remove_device("dev00001").unwrap();
+        assert!(read_lock(&state.profiles).is_empty());
         assert!(state.remove_device("dev00001").is_err());
+        // The saved file now explicitly lists zero devices.
+        let text = fs::read_to_string(&path).unwrap();
+        let file: DevicesFile = serde_json::from_str(&text).unwrap();
+        assert!(file.devices.is_empty());
+        assert!(load_devices(&path).is_empty());
+        // Adding a fresh device after removing all of them works.
+        let fresh = state.add_device("new phone").unwrap();
+        assert_eq!(load_devices(&path).len(), 1);
+        assert_eq!(load_devices(&path)[0].id, fresh.id);
         let _ = fs::remove_dir_all(&dir);
     }
 
