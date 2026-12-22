@@ -63,9 +63,20 @@ fn main() {
     };
     let dashboard_url = format!("http://{probe_host}:{port}/");
 
-    // Attach to a running engine, or start one ourselves.
+    // Attach to a running engine, or start one ourselves. If the background
+    // service was just (re)started - at logon or after an update - give it a
+    // few seconds to begin listening so the app attaches to it instead of
+    // spawning a second, competing engine.
+    let mut engine_up = engine_ready(&probe_host, port);
+    for _ in 0..10 {
+        if engine_up {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        engine_up = engine_ready(&probe_host, port);
+    }
     let mut child: Option<Child> = None;
-    let page_html = if engine_ready(&probe_host, port) {
+    let page_html = if engine_up {
         None
     } else {
         match start_engine(&settings) {

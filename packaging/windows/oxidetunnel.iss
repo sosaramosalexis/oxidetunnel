@@ -2,7 +2,7 @@
 ; Build with packaging\windows\build.ps1 (stages files into dist\stage and runs ISCC).
 
 #define MyAppName "OxideTunnel"
-#define MyAppVersion "0.2.3"
+#define MyAppVersion "0.2.4"
 #define MyAppPublisher "OxideTunnel contributors"
 #define MyAppExeName "oxidetunnel-app.exe"
 

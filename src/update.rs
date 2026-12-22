@@ -235,9 +235,12 @@ fn update_windows(release: &Release) -> Result<String, String> {
         .filter(|path| path.is_file());
     let ps_quote = |value: &str| value.replace('\'', "''");
     // Close the running tray app first so the installer can replace its
-    // executable without a file lock, then install silently and relaunch it.
+    // executable without a file lock, then install silently. Wait until the
+    // task-restarted engine answers on the local dashboard before reopening
+    // the app, so the app attaches to the background service instead of
+    // starting a competing engine of its own.
     let mut script = format!(
-        "Get-Process -Name 'oxidetunnel-app' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700; Start-Process -FilePath '{}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=\"autostart\"' -Wait",
+        "Get-Process -Name 'oxidetunnel-app' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700; Start-Process -FilePath '{}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=\"autostart\"' -Wait; for ($i = 0; $i -lt 60; $i++) {{ try {{ Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8787/api/status' -TimeoutSec 2 | Out-Null; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}",
         ps_quote(&installer.to_string_lossy())
     );
     if let Some(app) = &app {
