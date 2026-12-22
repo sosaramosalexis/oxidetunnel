@@ -1,0 +1,61 @@
+#!/bin/sh
+# Configures a per-user OxideTunnel service for the user who installed the .deb.
+set -e
+
+CONFIG_DIR=""
+USER_NAME=""
+USER_HOME=""
+USER_UID=""
+
+# When installed via sudo/dpkg, SUDO_USER (or PKEXEC_UID/LOGNAME) identifies
+# the desktop user rather than root.
+if [ -n "${SUDO_USER:-}" ]; then
+  USER_NAME="$SUDO_USER"
+elif [ -n "${PKEXEC_UID:-}" ]; then
+  USER_NAME="$(getent passwd "$PKEXEC_UID" | cut -d: -f1 || true)"
+fi
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "root" ]; then
+  USER_NAME="$(getent passwd 1000 | cut -d: -f1 || true)"
+fi
+if [ -n "$USER_NAME" ]; then
+  USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6 || true)"
+  USER_UID="$(id -u "$USER_NAME" 2>/dev/null || true)"
+fi
+
+if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ] && [ -n "$USER_UID" ]; then
+  CONFIG_DIR="$USER_HOME/.config/oxidetunnel"
+  ENV_FILE="$CONFIG_DIR/oxidetunnel.env"
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "==> Creating $ENV_FILE with a random access key..."
+    mkdir -p "$CONFIG_DIR"
+    KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    cat > "$ENV_FILE" <<EOF
+# OxideTunnel desktop configuration (keep this file private).
+# Dashboard: http://127.0.0.1:8787/  (open the OxideTunnel launcher)
+# To expose it on the LAN instead set OXIDETUNNEL_UI=0.0.0.0:8787 and
+# OXIDETUNNEL_UI_PASSWORD=<password>, then: systemctl --user restart oxidetunnel-user
+OXIDETUNNEL_ACCESS_KEY=$KEY
+OXIDETUNNEL_NAME=vpn
+OXIDETUNNEL_ROUTE=vpn
+OXIDETUNNEL_PROFILE=vpn
+OXIDETUNNEL_LISTEN=127.0.0.1:1080
+OXIDETUNNEL_UI=127.0.0.1:8787
+EOF
+    chown -R "$USER_UID:$(id -g "$USER_NAME")" "$CONFIG_DIR"
+    chmod 0700 "$CONFIG_DIR"
+    chmod 0600 "$ENV_FILE"
+  fi
+
+  # Enable lingering only when appropriate; on a normal desktop session
+  # systemd --user starts with the session and stops on logout.
+  if [ -d /run/systemd/system ]; then
+    echo "==> Enabling the per-user OxideTunnel service for $USER_NAME..."
+    su -s /bin/sh "$USER_NAME" -c 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user daemon-reload && XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user enable --now oxidetunnel-user.service' || \
+      echo "    Could not start the user service now; log out and back in, or run: systemctl --user enable --now oxidetunnel-user"
+  fi
+fi
+
+echo
+echo "OxideTunnel installed. Open the 'OxideTunnel' launcher from the app menu,"
+echo "or visit http://127.0.0.1:8787/ . Device setup QR codes are in [2] devices & setup."
+echo "For an always-on server install, use packaging/ubuntu/install.sh instead."

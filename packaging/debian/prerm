@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+  for home in /home/*; do
+    user="$(basename "$home")"
+    uid="$(id -u "$user" 2>/dev/null || true)"
+    if [ -n "$uid" ] && [ "$uid" -ge 1000 ] 2>/dev/null; then
+      su -s /bin/sh "$user" -c 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user disable --now oxidetunnel-user.service' >/dev/null 2>&1 || true
+    fi
+  done
+fi

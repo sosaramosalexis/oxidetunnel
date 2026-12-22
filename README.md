@@ -47,9 +47,10 @@ QR codes stay hidden until you reveal one.</sub>
 | Transport | [OpenTunnel](https://github.com/anomalyco/opentunnel) (`opentunnel` crate + relay at `opentunnel.xyz`, self-hostable via `--api`) |
 | Phone | [sing-box for Android](https://github.com/SagerNet/sing-box-for-android) — its `trojan` outbound over TLS; OxideTunnel implements the inner handshake and exit proxy |
 | Windows app | Native window hosting the embedded dashboard via WebView2 (`tao`, `wry`), system-tray button (`tray-icon`), installer built with Inno Setup |
+| Ubuntu desktop | `.deb` package: `/usr/bin/oxidetunnel`, desktop launcher, per-user systemd service (`oxidetunnel-user.service`) |
 | Ubuntu service | Systemd unit (`oxidetunnel.service`), self-contained binary |
 | Dashboard | Single embedded HTML/CSS/JS page, no external assets |
-| Runs on | Windows 10/11 x64 · Ubuntu/Debian servers (systemd) · Android phone with sing-box |
+| Runs on | Windows 10/11 x64 · Ubuntu/Debian desktop or server · Android phone with sing-box |
 | Network | Outbound HTTPS/WebSocket to `opentunnel.xyz` only; no inbound ports or port forwarding |
 
 ## Install — Windows
@@ -76,6 +77,46 @@ the release digest, installs it silently, and reopens the app.
 Config: `%APPDATA%\oxidetunnel\oxidetunnel.env` · logs: `%LOCALAPPDATA%\oxidetunnel\` ·
 restart service: `Stop-ScheduledTask oxidetunnel; Start-ScheduledTask oxidetunnel` · uninstall
 from *Settings → Apps*.
+
+## Install — Ubuntu desktop (`.deb`)
+
+For a normal Ubuntu/Debian desktop (no Rust needed). Download
+`oxidetunnel_<version>_amd64.deb` from the
+[latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
+
+```bash
+sudo apt install ./oxidetunnel_0.3.1_amd64.deb
+```
+
+(or double-click it in *Files*). The package:
+
+- installs `/usr/bin/oxidetunnel` and an **OxideTunnel** app-menu launcher that opens the
+  dashboard at `http://127.0.0.1:8787/`;
+- on first install creates `~/.config/oxidetunnel/oxidetunnel.env` with a random access key;
+- enables and starts a per-user systemd service `oxidetunnel-user.service` for the desktop
+  user who installed it (no root daemon, no `/etc` config).
+
+Useful commands:
+
+```bash
+systemctl --user status oxidetunnel-user
+systemctl --user restart oxidetunnel-user
+journalctl --user -u oxidetunnel-user -f
+```
+
+To open the dashboard from another device on the LAN, add to
+`~/.config/oxidetunnel/oxidetunnel.env`:
+
+```env
+OXIDETUNNEL_UI=0.0.0.0:8787
+OXIDETUNNEL_UI_PASSWORD=<a strong password>
+```
+
+then `systemctl --user restart oxidetunnel-user` and `sudo ufw allow 8787/tcp`.
+
+**Updates:** `sudo oxidetunnel --update` downloads the latest `.deb`, verifies its SHA-256
+against the release digest, and installs it with `apt` (or download and `sudo apt install
+./oxidetunnel_*.deb` again). For an always-on headless server use the server installer below.
 
 ## Install — Ubuntu / Debian server
 
@@ -135,9 +176,15 @@ cargo test
 cargo build --release                    # engine: target/release/oxidetunnel(.exe); dashboard UI is embedded
 cargo build --release --features gui --bin oxidetunnel-app   # Windows desktop app
 powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1   # Windows app + installer -> dist\
+powershell -ExecutionPolicy Bypass -File packaging\debian\build.ps1    # Ubuntu desktop .deb -> dist\ (via WSL)
 ```
 
 Windows builds need the MSVC toolchain, Windows SDK (`rc.exe`), and Inno Setup 6.
+
+The `.deb` can also be built directly on Ubuntu/Debian with Rust installed:
+`./packaging/debian/build.sh` (uses `dpkg-deb`; produces
+`dist/oxidetunnel_<version>_<arch>.deb`). The WSL build uses the `Ubuntu` distro by
+default; set `OXIDETUNNEL_WSL_DISTRO` to pick another.
 
 ## License
 

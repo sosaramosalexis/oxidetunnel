@@ -2,9 +2,9 @@
 //!
 //! - `check()` asks the GitHub API for the latest release and compares its tag
 //!   with this binary's version.
-//! - `perform()` downloads that release's installer (Windows) or source tarball
-//!   (Ubuntu/Debian), verifies the installer's SHA-256 against the digest
-//!   published by GitHub, and applies it.
+//! - `perform()` downloads that release's installer (Windows `.exe`, Ubuntu/Debian
+//!   `.deb`, falling back to the source tarball), verifies its SHA-256 against the
+//!   digest published by GitHub, and applies it.
 //!
 //! Only std processes + curl are used so it works from both the engine and the
 //! Windows tray app without extra dependencies.
@@ -28,6 +28,9 @@ pub struct Release {
     pub installer_url: Option<String>,
     pub installer_name: Option<String>,
     pub installer_digest: Option<String>,
+    pub deb_url: Option<String>,
+    pub deb_name: Option<String>,
+    pub deb_digest: Option<String>,
     pub source_url: Option<String>,
 }
 
@@ -63,10 +66,20 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     let version_text = tag.trim_start_matches(['v', 'V']).to_string();
     let version = parse_version(&tag).ok_or_else(|| format!("cannot parse release tag '{tag}'"))?;
 
+    let arch = if cfg!(target_arch = "x86_64") {
+        "amd64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        ""
+    };
     let expected_installer = format!("oxidetunnel-setup-{version_text}.exe");
     let mut installer_url = None;
     let mut installer_name = None;
     let mut installer_digest = None;
+    let mut deb_url = None;
+    let mut deb_name = None;
+    let mut deb_digest = None;
     if let Some(assets) = value["assets"].as_array() {
         // Prefer the exact installer for this release; fall back to any setup exe.
         let chosen = assets
@@ -87,6 +100,21 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
                 .filter(|digest| !digest.is_empty())
                 .map(str::to_string);
         }
+        let expected_deb = format!("oxidetunnel_{version_text}_{arch}.deb");
+        let chosen_deb = assets.iter().find(|asset| {
+            asset["name"].as_str().is_some_and(|name| {
+                name == expected_deb
+                    || (name.starts_with("oxidetunnel_") && name.ends_with(".deb"))
+            })
+        });
+        if let Some(asset) = chosen_deb {
+            deb_url = asset["browser_download_url"].as_str().map(str::to_string);
+            deb_name = asset["name"].as_str().map(str::to_string);
+            deb_digest = asset["digest"]
+                .as_str()
+                .filter(|digest| !digest.is_empty())
+                .map(str::to_string);
+        }
     }
     let source_url = Some(format!(
         "https://github.com/{REPO}/archive/refs/tags/{tag}.tar.gz"
@@ -99,6 +127,9 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
         installer_url,
         installer_name,
         installer_digest,
+        deb_url,
+        deb_name,
+        deb_digest,
         source_url,
     })
 }
@@ -273,11 +304,21 @@ fn update_windows(release: &Release) -> Result<String, String> {
 }
 
 fn update_unix(release: &Release) -> Result<String, String> {
-    // The systemd installer writes to /usr/local/bin and /etc, so it needs root.
+    // Both the .deb and the systemd installer write to /usr, so they need root.
     let uid = Command::new("id").arg("-u").output().ok();
     if let Some(uid) = uid {
         if uid.status.success() && String::from_utf8_lossy(&uid.stdout).trim() != "0" {
-            return Err("updating the service needs root: run `sudo oxidetunnel --update`".to_string());
+            return Err("updating needs root: run `sudo oxidetunnel --update`".to_string());
+        }
+    }
+    // A server install has /etc/oxidetunnel/oxidetunnel.env and the system
+    // unit; keep updating it through the server installer so /usr/local/bin
+    // and the service stay in sync. A desktop .deb install updates via .deb.
+    let server_install = Path::new("/etc/oxidetunnel/oxidetunnel.env").is_file()
+        || Path::new("/etc/systemd/system/oxidetunnel.service").is_file();
+    if !server_install {
+        if let (Some(url), Some(name)) = (release.deb_url.as_deref(), release.deb_name.as_deref()) {
+            return update_deb(release, url, name);
         }
     }
     let url = release
@@ -335,6 +376,49 @@ fn update_unix(release: &Release) -> Result<String, String> {
     ))
 }
 
+fn update_deb(release: &Release, url: &str, name: &str) -> Result<String, String> {
+    let dir = updates_dir().join(format!("deb-{}", release.version_text));
+    fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let deb = dir.join(name);
+    let deb_text = deb.to_string_lossy().to_string();
+    run_curl(&[
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "600",
+        "-o",
+        &deb_text,
+        url,
+    ])?;
+
+    if let Some(expected) = release.deb_digest.as_deref() {
+        let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
+        let actual = sha256_file(&deb)?;
+        if actual != expected {
+            let _ = fs::remove_file(&deb);
+            return Err(format!(
+                "downloaded .deb failed its SHA-256 check (expected {expected}, got {actual}); update cancelled"
+            ));
+        }
+    }
+
+    let status = Command::new("apt")
+        .args(["install", "-y", "--reinstall", &deb_text])
+        .status()
+        .map_err(|error| format!("could not run apt install: {error}"))?;
+    let _ = fs::remove_dir_all(&dir);
+    if !status.success() {
+        return Err(format!("apt install exited with {status}; update cancelled"));
+    }
+    Ok(format!(
+        "OxideTunnel {} installed from {name}. If running as a server, restart with `sudo systemctl restart oxidetunnel`; otherwise restart the user service or reopen the dashboard.",
+        release.version_text
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +452,10 @@ mod tests {
             "assets": [
                 { "name": "oxidetunnel-setup-0.2.3.exe",
                   "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel-setup-0.2.3.exe",
-                  "digest": "sha256:abc123" }
+                  "digest": "sha256:abc123" },
+                { "name": "oxidetunnel_0.2.3_amd64.deb",
+                  "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel_0.2.3_amd64.deb",
+                  "digest": "sha256:def456" }
             ]
         }"#;
         let release = parse_release(json).unwrap();
@@ -378,6 +465,9 @@ mod tests {
         assert_eq!(release.installer_name.as_deref(), Some("oxidetunnel-setup-0.2.3.exe"));
         assert_eq!(release.installer_digest.as_deref(), Some("sha256:abc123"));
         assert!(release.installer_url.unwrap().ends_with("oxidetunnel-setup-0.2.3.exe"));
+        assert_eq!(release.deb_name.as_deref(), Some("oxidetunnel_0.2.3_amd64.deb"));
+        assert_eq!(release.deb_digest.as_deref(), Some("sha256:def456"));
+        assert!(release.deb_url.unwrap().ends_with("oxidetunnel_0.2.3_amd64.deb"));
         assert!(release.source_url.unwrap().ends_with("/archive/refs/tags/v0.2.3.tar.gz"));
     }
 
@@ -386,5 +476,7 @@ mod tests {
         let release = parse_release(r#"{"tag_name":"v0.2.3","assets":[]}"#).unwrap();
         assert!(release.installer_url.is_none());
         assert!(release.installer_digest.is_none());
+        assert!(release.deb_url.is_none());
+        assert!(release.deb_digest.is_none());
     }
 }

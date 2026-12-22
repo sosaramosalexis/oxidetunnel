@@ -1,0 +1,19 @@
+[Unit]
+Description=OxideTunnel - personal VPN-style exit proxy over OpenTunnel
+Documentation=https://github.com/sosaramosalexis/oxidetunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Keeps the tunnel identity and dashboard config in the user's home directory.
+Environment=OXIDETUNNEL_CONFIG=%h/.config/oxidetunnel/oxidetunnel.env
+Environment=OXIDETUNNEL_NO_OPEN=1
+EnvironmentFile=-%h/.config/oxidetunnel/oxidetunnel.env
+ExecStart=/usr/bin/oxidetunnel
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

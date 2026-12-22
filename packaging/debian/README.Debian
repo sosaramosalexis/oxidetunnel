@@ -1,0 +1,30 @@
+OxideTunnel for Ubuntu / Debian desktop
+=======================================
+
+This package installs the OxideTunnel exit proxy (/usr/bin/oxidetunnel), a
+desktop launcher that opens the dashboard at http://127.0.0.1:8787/, and a
+per-user systemd service (oxidetunnel-user.service).
+
+First install creates ~/.config/oxidetunnel/oxidetunnel.env with a random
+access key and starts the service for the installing desktop user. Your phone
+profile's setup URL and QR code are in the dashboard under [2] devices & setup.
+
+Useful commands:
+  systemctl --user status oxidetunnel-user
+  systemctl --user restart oxidetunnel-user
+  journalctl --user -u oxidetunnel-user -f
+
+To allow other devices on your LAN to open the dashboard (plain HTTP, so only
+on a trusted network):
+  OXIDETUNNEL_UI=0.0.0.0:8787
+  OXIDETUNNEL_UI_PASSWORD=<a strong password>
+  sudo ufw allow 8787/tcp
+  systemctl --user restart oxidetunnel-user
+
+For a headless Ubuntu server (systemd system service, boot-start without a
+login session), use the server installer instead:
+  curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash
+
+Upgrading:
+  sudo apt install ./oxidetunnel_*.deb
+  or: sudo oxidetunnel --update

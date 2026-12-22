@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OxideTunnel
+GenericName=VPN exit proxy dashboard
+Comment=Open the OxideTunnel dashboard and device setup
+Exec=xdg-open http://127.0.0.1:8787/
+Icon=oxidetunnel
+Terminal=false
+Categories=Network;VPN;
+StartupNotify=false
