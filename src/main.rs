@@ -8,6 +8,7 @@
 //! ```
 
 mod lan;
+mod update;
 mod wire;
 
 use std::collections::{HashMap, VecDeque};
@@ -87,6 +88,10 @@ OPTIONS:
     --local-only               only run the local proxy listener and dashboard (debugging; no OpenTunnel)
     --delete-tunnel            delete the tunnel for PROFILE on the relay and locally, then exit
     --hash-password <PW>       print hex(SHA-224(PW)) and exit
+    --check-update             ask GitHub for the latest release; exit 10 if a newer one exists
+    --update                   download and install the latest GitHub release
+                               (Windows: runs the installer and reopens the app;
+                               Ubuntu: run with sudo, reinstalls the systemd service)
     -V, --version              print the version and exit
     -h, --help                 show this help
 
@@ -110,6 +115,8 @@ struct Args {
     no_qr: bool,
     local_only: bool,
     delete_tunnel: bool,
+    check_update: bool,
+    update: bool,
     version: bool,
     help: bool,
 }
@@ -140,6 +147,8 @@ where
             "--no-qr" => parsed.no_qr = true,
             "--local-only" => parsed.local_only = true,
             "--delete-tunnel" => parsed.delete_tunnel = true,
+            "--check-update" => parsed.check_update = true,
+            "--update" => parsed.update = true,
             "-V" | "--version" => parsed.version = true,
             "-h" | "--help" => parsed.help = true,
             other => return Err(format!("unknown argument '{other}' (try --help)")),
@@ -485,6 +494,27 @@ async fn real_main() -> Result<(), AnyError> {
     if args.version {
         println!("oxidetunnel {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if args.check_update {
+        match update::check() {
+            Ok(check) => {
+                println!("{}", check.message);
+                std::process::exit(if check.available { 10 } else { 0 });
+            }
+            Err(error) => {
+                eprintln!("oxidetunnel: could not check for updates: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.update {
+        return match update::perform() {
+            Ok(message) => {
+                println!("{message}");
+                Ok(())
+            }
+            Err(error) => Err(format!("update failed: {error}").into()),
+        };
     }
     if let Some(password) = args.hash_password.as_deref() {
         let key = password_key(password);

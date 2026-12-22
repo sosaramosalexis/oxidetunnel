@@ -69,6 +69,10 @@ The installer is per-user (no admin rights):
 - registers the hidden background service **`oxidetunnel`** (starts at sign-in, restarts if it
   exits; can be unticked in the installer).
 
+**Updates:** the app checks GitHub Releases at launch and the tray menu has **Check for
+updates…**. If a newer release exists it downloads the installer, verifies its SHA-256 against
+the release digest, installs it silently, and reopens the app.
+
 Config: `%APPDATA%\oxidetunnel\oxidetunnel.env` · logs: `%LOCALAPPDATA%\oxidetunnel\` ·
 restart service: `Stop-ScheduledTask oxidetunnel; Start-ScheduledTask oxidetunnel` · uninstall
 from *Settings → Apps*.
@@ -100,7 +104,9 @@ From a clone: `sudo ./packaging/ubuntu/install.sh [--name home] [--ui ADDR] [--u
   your firewall.
 - Config: `/etc/oxidetunnel/oxidetunnel.env` · logs: `journalctl -u oxidetunnel -f` ·
   restart: `sudo systemctl restart oxidetunnel` · remove:
-  `sudo ./packaging/ubuntu/uninstall.sh [--purge]` · update: `git pull && sudo ./packaging/ubuntu/install.sh`.
+  `sudo ./packaging/ubuntu/uninstall.sh [--purge]`.
+- **Updates:** `sudo oxidetunnel --update` downloads the latest tagged GitHub release,
+  re-runs the installer and restarts the service (or re-run the one-liner above).
 
 ## Connect your phone
 

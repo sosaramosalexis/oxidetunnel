@@ -20,6 +20,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
@@ -102,18 +104,26 @@ fn main() {
     let open_item = MenuItem::with_id("open", "Open OxideTunnel", true, None);
     let start_item = MenuItem::with_id("start", "Start VPN  (on)", true, None);
     let stop_item = MenuItem::with_id("stop", "Stop VPN  (off)", true, None);
+    let update_item = MenuItem::with_id("update", "Check for updates...", true, None);
     let quit_item = MenuItem::with_id("quit", "Quit OxideTunnel", true, None);
     let separator_one = PredefinedMenuItem::separator();
     let separator_two = PredefinedMenuItem::separator();
+    let separator_three = PredefinedMenuItem::separator();
     let menu = Menu::with_items(&[
         &open_item,
         &separator_one,
         &start_item,
         &stop_item,
         &separator_two,
+        &update_item,
+        &separator_three,
         &quit_item,
     ])
     .expect("failed to build the tray menu");
+
+    // Update checks run on background threads and report back through this channel.
+    let (update_tx, update_rx): (Sender<UpdateMsg>, Receiver<UpdateMsg>) = mpsc::channel();
+    spawn_update_check(update_tx.clone(), false);
 
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -131,6 +141,40 @@ fn main() {
         // event loop responsive to the taskbar button without extra threads.
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120));
 
+        while let Ok(message) = update_rx.try_recv() {
+            match message {
+                UpdateMsg::Checked { manual, available, message } => {
+                    if available {
+                        let prompt = format!(
+                            "{message}\n\nDownload and install it now?\nOxideTunnel will close, install, and reopen."
+                        );
+                        if message_box(&prompt, "OxideTunnel - update", true) {
+                            spawn_update_run(update_tx.clone());
+                        }
+                    } else if manual {
+                        message_box(&message, "OxideTunnel - updates", false);
+                    }
+                }
+                UpdateMsg::Failed { manual, message } => {
+                    if manual {
+                        message_box(
+                            &format!("Could not check for updates:\n{message}"),
+                            "OxideTunnel - updates",
+                            false,
+                        );
+                    }
+                }
+                UpdateMsg::Updated(Ok(_)) => {
+                    // The updater closes this app, installs, and reopens it.
+                    stop_owned_engine(&mut child);
+                    *control_flow = ControlFlow::Exit;
+                }
+                UpdateMsg::Updated(Err(message)) => {
+                    message_box(&format!("Update failed:\n{message}"), "OxideTunnel - update", false);
+                }
+            }
+        }
+
         while let Ok(menu_event) = MenuEvent::receiver().try_recv() {
             match menu_event.id.0.as_str() {
                 "open" => show_window(&window),
@@ -144,6 +188,7 @@ fn main() {
                         eprintln!("oxidetunnel-app: could not stop the VPN: {error}");
                     }
                 }
+                "update" => spawn_update_check(update_tx.clone(), true),
                 "quit" => {
                     stop_owned_engine(&mut child);
                     *control_flow = ControlFlow::Exit;
@@ -190,6 +235,125 @@ fn stop_owned_engine(child: &mut Option<Child>) {
         let _ = child.wait();
     }
     *child = None;
+}
+
+// --- updates (engine --check-update / --update talk to GitHub Releases) -----
+
+enum UpdateMsg {
+    Checked { manual: bool, available: bool, message: String },
+    Failed { manual: bool, message: String },
+    Updated(Result<String, String>),
+}
+
+/// Runs `oxidetunnel.exe --check-update` and reports the result.
+fn spawn_update_check(sender: Sender<UpdateMsg>, manual: bool) {
+    thread::spawn(move || {
+        let Some(engine) = engine_path() else {
+            let _ = sender.send(UpdateMsg::Failed {
+                manual,
+                message: "oxidetunnel.exe was not found next to the app".to_string(),
+            });
+            return;
+        };
+        let mut command = Command::new(&engine);
+        command.arg("--check-update").stdin(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        match command.output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                match output.status.code() {
+                    Some(10) => {
+                        let _ = sender.send(UpdateMsg::Checked { manual, available: true, message: stdout });
+                    }
+                    Some(0) => {
+                        let _ = sender.send(UpdateMsg::Checked { manual, available: false, message: stdout });
+                    }
+                    code => {
+                        let message = if !stderr.is_empty() {
+                            stderr
+                        } else if !stdout.is_empty() {
+                            stdout
+                        } else {
+                            format!("--check-update exited with {code:?}")
+                        };
+                        let _ = sender.send(UpdateMsg::Failed { manual, message });
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = sender.send(UpdateMsg::Failed {
+                    manual,
+                    message: format!("could not run --check-update: {error}"),
+                });
+            }
+        }
+    });
+}
+
+/// Runs `oxidetunnel.exe --update` (downloads, verifies, installs) and reports.
+fn spawn_update_run(sender: Sender<UpdateMsg>) {
+    thread::spawn(move || {
+        let Some(engine) = engine_path() else {
+            let _ = sender.send(UpdateMsg::Updated(Err(
+                "oxidetunnel.exe was not found next to the app".to_string(),
+            )));
+            return;
+        };
+        let mut command = Command::new(&engine);
+        command.arg("--update").stdin(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        match command.output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if output.status.success() {
+                    let _ = sender.send(UpdateMsg::Updated(Ok(stdout)));
+                } else {
+                    let message = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("--update exited with {}", output.status)
+                    };
+                    let _ = sender.send(UpdateMsg::Updated(Err(message)));
+                }
+            }
+            Err(error) => {
+                let _ = sender.send(UpdateMsg::Updated(Err(format!("could not run --update: {error}"))));
+            }
+        }
+    });
+}
+
+/// Native message box; returns true when the user pressed Yes.
+fn message_box(text: &str, title: &str, yes_no: bool) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut core::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                utype: u32,
+            ) -> i32;
+        }
+        let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // MB_YESNO (0x04) / MB_OK (0x00) + MB_ICONINFORMATION (0x40)
+        let flags = if yes_no { 0x44 } else { 0x40 };
+        let result = unsafe { MessageBoxW(std::ptr::null_mut(), text_w.as_ptr(), title_w.as_ptr(), flags) };
+        result == 6 // IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, title, yes_no);
+        false
+    }
 }
 
 // --- engine control from the tray (talks to the local dashboard API) --------

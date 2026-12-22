@@ -1,0 +1,387 @@
+//! Self-update from GitHub Releases.
+//!
+//! - `check()` asks the GitHub API for the latest release and compares its tag
+//!   with this binary's version.
+//! - `perform()` downloads that release's installer (Windows) or source tarball
+//!   (Ubuntu/Debian), verifies the installer's SHA-256 against the digest
+//!   published by GitHub, and applies it.
+//!
+//! Only std processes + curl are used so it works from both the engine and the
+//! Windows tray app without extra dependencies.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
+
+pub const REPO: &str = "sosaramosalexis/oxidetunnel";
+const API_LATEST: &str = "https://api.github.com/repos/sosaramosalexis/oxidetunnel/releases/latest";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    /// Normalized version without the leading `v` (e.g. "0.2.2").
+    pub version_text: String,
+    pub version: (u64, u64, u64),
+    pub installer_url: Option<String>,
+    pub installer_name: Option<String>,
+    pub installer_digest: Option<String>,
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub available: bool,
+    pub message: String,
+    pub release: Release,
+}
+
+/// Parses "v0.2.2" or "0.2.2" (ignoring any "-pre" suffix) into (major, minor, patch).
+pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = text.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split('-').next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Parses the JSON of the GitHub "latest release" API response.
+pub fn parse_release(json: &str) -> Result<Release, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| format!("GitHub returned invalid JSON: {error}"))?;
+    let tag = value["tag_name"]
+        .as_str()
+        .ok_or_else(|| "release has no tag_name".to_string())?
+        .to_string();
+    let version_text = tag.trim_start_matches(['v', 'V']).to_string();
+    let version = parse_version(&tag).ok_or_else(|| format!("cannot parse release tag '{tag}'"))?;
+
+    let expected_installer = format!("oxidetunnel-setup-{version_text}.exe");
+    let mut installer_url = None;
+    let mut installer_name = None;
+    let mut installer_digest = None;
+    if let Some(assets) = value["assets"].as_array() {
+        // Prefer the exact installer for this release; fall back to any setup exe.
+        let chosen = assets
+            .iter()
+            .find(|asset| asset["name"].as_str() == Some(expected_installer.as_str()))
+            .or_else(|| {
+                assets.iter().find(|asset| {
+                    asset["name"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("oxidetunnel-setup-") && name.ends_with(".exe"))
+                })
+            });
+        if let Some(asset) = chosen {
+            installer_url = asset["browser_download_url"].as_str().map(str::to_string);
+            installer_name = asset["name"].as_str().map(str::to_string);
+            installer_digest = asset["digest"]
+                .as_str()
+                .filter(|digest| !digest.is_empty())
+                .map(str::to_string);
+        }
+    }
+    let source_url = Some(format!(
+        "https://github.com/{REPO}/archive/refs/tags/{tag}.tar.gz"
+    ));
+
+    Ok(Release {
+        tag,
+        version_text,
+        version,
+        installer_url,
+        installer_name,
+        installer_digest,
+        source_url,
+    })
+}
+
+fn run_curl(args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = Command::new("curl")
+        .args(args)
+        .output()
+        .map_err(|error| format!("could not run curl: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("curl failed ({}): {}", output.status, stderr.trim()));
+    }
+    Ok(output.stdout)
+}
+
+/// Fetches the latest release from the GitHub API.
+pub fn fetch_latest() -> Result<Release, String> {
+    let body = run_curl(&[
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "25",
+        "-H",
+        "User-Agent: OxideTunnel-Updater",
+        "-H",
+        "Accept: application/vnd.github+json",
+        API_LATEST,
+    ])?;
+    parse_release(&String::from_utf8_lossy(&body))
+}
+
+/// Compares the latest GitHub release with this binary's version.
+pub fn check() -> Result<Check, String> {
+    let current_text = env!("CARGO_PKG_VERSION").to_string();
+    let current = parse_version(&current_text).ok_or("invalid built-in version")?;
+    let release = fetch_latest()?;
+    let available = release.version > current;
+    let message = if available {
+        format!(
+            "Update available: {current_text} -> {} (tag {})",
+            release.version_text, release.tag
+        )
+    } else {
+        format!("OxideTunnel {current_text} is up to date (latest release: {}).", release.tag)
+    };
+    Ok(Check {
+        available,
+        message,
+        release,
+    })
+}
+
+/// Downloads the latest release and applies it.
+pub fn perform() -> Result<String, String> {
+    let found = check()?;
+    if !found.available {
+        return Ok(found.message);
+    }
+    if cfg!(windows) {
+        update_windows(&found.release)
+    } else {
+        update_unix(&found.release)
+    }
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn updates_dir() -> PathBuf {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir)
+            .join("oxidetunnel")
+            .join("updates")
+    } else {
+        env::temp_dir().join("oxidetunnel-updates")
+    }
+}
+
+fn update_windows(release: &Release) -> Result<String, String> {
+    let url = release
+        .installer_url
+        .as_deref()
+        .ok_or_else(|| format!("release {} has no Windows installer asset", release.tag))?;
+    let name = release
+        .installer_name
+        .clone()
+        .unwrap_or_else(|| format!("oxidetunnel-setup-{}.exe", release.version_text));
+    let dir = updates_dir();
+    fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let installer = dir.join(&name);
+    let _ = fs::remove_file(&installer);
+
+    let url_text = url.to_string();
+    let installer_text = installer.to_string_lossy().to_string();
+    run_curl(&[
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "600",
+        "-o",
+        &installer_text,
+        &url_text,
+    ])?;
+
+    if let Some(expected) = release.installer_digest.as_deref() {
+        let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
+        let actual = sha256_file(&installer)?;
+        if actual != expected {
+            let _ = fs::remove_file(&installer);
+            return Err(format!(
+                "downloaded installer failed its SHA-256 check (expected {expected}, got {actual}); update cancelled"
+            ));
+        }
+    }
+
+    // Let PowerShell wait for the installer, then reopen the app. Running it
+    // detached means this process (or the app that called us) can exit first,
+    // so the installer can replace the executables without file locks.
+    let app = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("oxidetunnel-app.exe")))
+        .filter(|path| path.is_file());
+    let ps_quote = |value: &str| value.replace('\'', "''");
+    // Close the running tray app first so the installer can replace its
+    // executable without a file lock, then install silently and relaunch it.
+    let mut script = format!(
+        "Get-Process -Name 'oxidetunnel-app' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700; Start-Process -FilePath '{}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=\"autostart\"' -Wait",
+        ps_quote(&installer.to_string_lossy())
+    );
+    if let Some(app) = &app {
+        script.push_str(&format!(
+            "; Start-Process -FilePath '{}'",
+            ps_quote(&app.to_string_lossy())
+        ));
+    }
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
+    {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .spawn()
+            .map_err(|error| format!("could not start the installer helper: {error}"))?;
+    }
+
+    Ok(format!(
+        "Installing OxideTunnel {}: the installer is running in the background and the app will reopen.",
+        release.version_text
+    ))
+}
+
+fn update_unix(release: &Release) -> Result<String, String> {
+    // The systemd installer writes to /usr/local/bin and /etc, so it needs root.
+    let uid = Command::new("id").arg("-u").output().ok();
+    if let Some(uid) = uid {
+        if uid.status.success() && String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+            return Err("updating the service needs root: run `sudo oxidetunnel --update`".to_string());
+        }
+    }
+    let url = release
+        .source_url
+        .as_deref()
+        .ok_or_else(|| format!("release {} has no source archive", release.tag))?;
+    let dir = updates_dir().join(format!("src-{}", release.version_text));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let archive = dir.join("source.tar.gz");
+    let archive_text = archive.to_string_lossy().to_string();
+    run_curl(&[
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "600",
+        "-o",
+        &archive_text,
+        url,
+    ])?;
+
+    let tar_status = Command::new("tar")
+        .args(["-xzf", &archive_text, "-C", &dir.to_string_lossy()])
+        .status()
+        .map_err(|error| format!("could not run tar: {error}"))?;
+    if !tar_status.success() {
+        return Err("could not extract the release source archive".to_string());
+    }
+
+    let source_root = fs::read_dir(&dir)
+        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| path.join("packaging/ubuntu/install.sh").is_file())
+        .ok_or_else(|| "release archive does not contain packaging/ubuntu/install.sh".to_string())?;
+    let installer = source_root.join("packaging/ubuntu/install.sh");
+
+    // Inherit stdio so the installer's progress and summary are shown.
+    let status = Command::new("bash")
+        .arg(&installer)
+        .status()
+        .map_err(|error| format!("could not run the installer: {error}"))?;
+    let _ = fs::remove_dir_all(&dir);
+    if !status.success() {
+        return Err(format!(
+            "the installer exited with {} - the service was not updated",
+            status
+        ));
+    }
+    Ok(format!(
+        "OxideTunnel {} installed. The service was restarted; open the dashboard to see the new version.",
+        release.version_text
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_versions() {
+        assert_eq!(parse_version("v0.2.2"), Some((0, 2, 2)));
+        assert_eq!(parse_version("0.2.2"), Some((0, 2, 2)));
+        assert_eq!(parse_version("v1.0.0-rc.1"), Some((1, 0, 0)));
+        assert_eq!(parse_version("v0.10"), Some((0, 10, 0)));
+        assert_eq!(parse_version("garbage"), None);
+        assert_eq!(parse_version("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        let path = env::temp_dir().join(format!("oxidetunnel-sha-test-{}.txt", std::process::id()));
+        fs::write(&path, b"abc").unwrap();
+        let digest = sha256_file(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn parses_github_release_json() {
+        let json = r#"{
+            "tag_name": "v0.2.3",
+            "assets": [
+                { "name": "oxidetunnel-setup-0.2.3.exe",
+                  "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel-setup-0.2.3.exe",
+                  "digest": "sha256:abc123" }
+            ]
+        }"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(release.tag, "v0.2.3");
+        assert_eq!(release.version_text, "0.2.3");
+        assert_eq!(release.version, (0, 2, 3));
+        assert_eq!(release.installer_name.as_deref(), Some("oxidetunnel-setup-0.2.3.exe"));
+        assert_eq!(release.installer_digest.as_deref(), Some("sha256:abc123"));
+        assert!(release.installer_url.unwrap().ends_with("oxidetunnel-setup-0.2.3.exe"));
+        assert!(release.source_url.unwrap().ends_with("/archive/refs/tags/v0.2.3.tar.gz"));
+    }
+
+    #[test]
+    fn release_without_installer_is_parsed_but_has_no_asset() {
+        let release = parse_release(r#"{"tag_name":"v0.2.3","assets":[]}"#).unwrap();
+        assert!(release.installer_url.is_none());
+        assert!(release.installer_digest.is_none());
+    }
+}
