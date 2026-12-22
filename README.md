@@ -85,7 +85,7 @@ For a normal Ubuntu/Debian desktop (no Rust needed). Download
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
 
 ```bash
-sudo apt install ./oxidetunnel_0.3.2_amd64.deb
+sudo apt install ./oxidetunnel_0.3.3_amd64.deb
 ```
 
 (or double-click it in *Files*). The package:

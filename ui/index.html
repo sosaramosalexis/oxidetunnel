@@ -49,9 +49,11 @@
   /* hover-reactive text: .a is the resting label, .b appears on hover */
   .swap { display: inline-grid; vertical-align: bottom; }
   .swap > span { grid-area: 1 / 1; white-space: nowrap; transition: opacity 0.16s ease, transform 0.18s var(--ease); }
-  .swap > .b { opacity: 0; transform: translateY(4px); }
-  .swap:hover > .a, .hov:hover .swap > .a { opacity: 0; transform: translateY(-4px); }
+  .swap > .b { opacity: 0; transform: translateY(2px); }
+  .swap:hover > .a, .hov:hover .swap > .a { opacity: 0; transform: translateY(-2px); }
   .swap:hover > .b, .hov:hover .swap > .b { opacity: 1; transform: translateY(0); }
+  /* captions are .cap.swap; keep them as the two-label grid instead of block */
+  .cap.swap { display: inline-grid; }
 
   /* ---------- top bar ---------- */
   .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 14px; }
@@ -120,6 +122,7 @@
   .stat:hover { border-color: var(--line-3); background: var(--bg-2); }
   .stat b { display: block; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; line-height: 1.25; }
   .stat .cap { display: block; font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.07em; margin-top: 2px; min-height: 16px; }
+  .stat .cap.swap, .tile .cap.swap { display: inline-grid; }
   .urlrow { display: flex; align-items: center; gap: 9px; background: var(--inset); border: 1px solid var(--line); border-radius: 2px; padding: 8px 9px 8px 12px; min-width: 0; }
   .urlrow .k { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; flex: none; }
   .urlrow .v { flex: 1; min-width: 0; color: var(--text-2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
