@@ -11,7 +11,7 @@ mod lan;
 mod update;
 mod wire;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -28,12 +28,14 @@ use base64::Engine as _;
 use opentunnel::{Client, ClientOptions, Event, ProxyProtocol, Route, Routes, State, Storage, Tunnel};
 use qrcode::QrCode;
 use qrcode::render::{svg, unicode};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast::error::RecvError, watch};
+use tokio_rustls::TlsAcceptor;
 
 use wire::{CMD_TCP, KEY_LEN, constant_time_eq, parse_key, password_key, read_handshake_any};
 
@@ -51,6 +53,10 @@ const MAX_ACTIVITY: usize = 200;
 const HISTORY_LEN: usize = 60;
 /// Visitor networks idle for longer than this are dropped from the dashboard.
 const VISITOR_IDLE_SECS: u64 = 15 * 60;
+/// Failed dashboard logins are throttled per peer IP; entries are pruned above this.
+const LOGIN_TRACK_MAX: usize = 1024;
+const LOGIN_IDLE_SECS: u64 = 30 * 60;
+const DASHBOARD_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const SINGBOX_TEMPLATE: &str = include_str!("../config/sing-box-android.json");
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -87,6 +93,15 @@ OPTIONS:
     --ui-password <PW>         require HTTP Basic login for the dashboard (any username, this
                                password; or env OXIDETUNNEL_UI_PASSWORD). Required when --ui is not
                                a loopback address, e.g. --ui 0.0.0.0:8787
+    --ui-tls                   serve the dashboard over HTTPS (or env OXIDETUNNEL_UI_TLS=1). Uses
+                               --ui-cert/--ui-key when given, otherwise generates and reuses a
+                               self-signed certificate in the OpenTunnel data folder
+    --no-ui-tls                disable HTTPS when OXIDETUNNEL_UI_TLS is set
+    --ui-cert <PEM>            TLS certificate chain for the dashboard (or env OXIDETUNNEL_UI_CERT)
+    --ui-key <PEM>             TLS private key for the dashboard (or env OXIDETUNNEL_UI_KEY);
+                               must be given together with --ui-cert
+    --device-ttl-days <DAYS>   expire device access keys after DAYS (0 = never; or env
+                               OXIDETUNNEL_DEVICE_TTL_DAYS); existing connections are cut on expiry
     --no-open                  do not open the dashboard in a browser (or env OXIDETUNNEL_NO_OPEN)
     --write-singbox <PATH>     write a sing-box Android profile for this tunnel and password
     --no-qr                    do not serve the phone profile or print its QR code
@@ -114,6 +129,10 @@ struct Args {
     api: Option<String>,
     ui: Option<String>,
     ui_password: Option<String>,
+    ui_tls: Option<bool>,
+    ui_cert: Option<PathBuf>,
+    ui_key: Option<PathBuf>,
+    device_ttl_days: Option<u64>,
     no_open: bool,
     write_singbox: Option<PathBuf>,
     hash_password: Option<String>,
@@ -146,6 +165,18 @@ where
             "--api" => parsed.api = Some(value("--api")?),
             "--ui" => parsed.ui = Some(value("--ui")?),
             "--ui-password" => parsed.ui_password = Some(value("--ui-password")?),
+            "--ui-tls" => parsed.ui_tls = Some(true),
+            "--no-ui-tls" => parsed.ui_tls = Some(false),
+            "--ui-cert" => parsed.ui_cert = Some(PathBuf::from(value("--ui-cert")?)),
+            "--ui-key" => parsed.ui_key = Some(PathBuf::from(value("--ui-key")?)),
+            "--device-ttl-days" => {
+                let raw = value("--device-ttl-days")?;
+                parsed.device_ttl_days = Some(
+                    raw.trim()
+                        .parse::<u64>()
+                        .map_err(|_| "--device-ttl-days must be a non-negative number".to_string())?,
+                );
+            }
             "--write-singbox" => parsed.write_singbox = Some(PathBuf::from(value("--write-singbox")?)),
             "--hash-password" => parsed.hash_password = Some(value("--hash-password")?),
             "--no-open" => parsed.no_open = true,
@@ -164,6 +195,18 @@ where
 
 fn env_nonempty(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Parses a boolean environment flag such as `OXIDETUNNEL_UI_TLS=1`.
+fn parse_bool_env(name: &str) -> Result<Option<bool>, String> {
+    let Some(raw) = env_nonempty(name) else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        other => Err(format!("{name} must be true/false (got '{other}')")),
+    }
 }
 
 /// `$XDG_DATA_HOME/opentunnel` (same layout as the OpenTunnel CLI and SDK), with
@@ -189,6 +232,10 @@ struct RunOptions {
     api: Option<String>,
     ui: Option<SocketAddr>,
     ui_password: Option<String>,
+    ui_tls: bool,
+    ui_cert: Option<PathBuf>,
+    ui_key: Option<PathBuf>,
+    device_ttl_secs: Option<u64>,
     open_browser: bool,
     write_singbox: Option<PathBuf>,
     no_qr: bool,
@@ -240,11 +287,19 @@ struct DeviceProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
     created_at: u64,
+    /// Unix timestamp after which this device's access key is rejected and
+    /// active connections are closed. `None` means the key never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
 }
 
 impl DeviceProfile {
     fn handshake_key(&self) -> [u8; KEY_LEN] {
         parse_key(&self.key).unwrap_or([0u8; KEY_LEN])
+    }
+
+    fn is_expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|expires| now >= expires)
     }
 }
 
@@ -274,11 +329,32 @@ struct VisitorNet {
     last_seen: u64,
 }
 
+/// Failed dashboard login tracking for one peer IP.
+struct LoginThrottle {
+    failures: u32,
+    last_failure: Instant,
+    locked_until: Instant,
+}
+
+fn login_backoff(failures: u32) -> Duration {
+    let exponent = failures.saturating_sub(1).min(9);
+    Duration::from_secs((1u64 << exponent).min(300))
+}
+
 struct AppState {
     /// Label for the dashboard (e.g. "home" or "work").
     name: String,
     /// When set, the dashboard requires HTTP Basic auth with this password.
     ui_password: Option<String>,
+    /// Bumped whenever device keys change (rotate, remove, revoke-all, expiry)
+    /// so active relayed connections can revalidate and close immediately.
+    profiles_revision: watch::Sender<u64>,
+    /// Failed dashboard logins per peer IP, for rate limiting.
+    login_failures: Mutex<HashMap<IpAddr, LoginThrottle>>,
+    /// Lifetime applied to newly added/rotated device keys, when configured.
+    device_ttl_secs: Option<u64>,
+    /// Device ids already observed as expired, to log/bump revision once.
+    expired_devices: Mutex<HashSet<String>>,
     /// On/off switch: while false the tunnel claims no routes, so the relay
     /// refuses visitors, and active relayed connections are cut.
     enabled: watch::Sender<bool>,
@@ -470,13 +546,15 @@ impl AppState {
         } else {
             None
         };
+        let now = unix_now();
         let device = DeviceProfile {
             id,
             name,
             password: Some(password),
             key: key_hex,
             token,
-            created_at: unix_now(),
+            created_at: now,
+            expires_at: self.new_expiry(now),
         };
         write_lock(&self.profiles).push(device.clone());
         if let Err(error) = self.save_profiles() {
@@ -518,22 +596,109 @@ impl AppState {
         Ok(())
     }
 
+    fn new_expiry(&self, now: u64) -> Option<u64> {
+        self.device_ttl_secs.map(|secs| now.saturating_add(secs))
+    }
+
+    fn bump_profiles_revision(&self) {
+        let next = self.profiles_revision.borrow().wrapping_add(1);
+        self.profiles_revision.send_replace(next);
+    }
+
+    /// True when the device still exists, has not expired, and its current
+    /// access key matches `key`. Active connections use this to stop as soon
+    /// as their key is revoked, rotated, removed or expired.
+    fn device_key_is_current(&self, device_id: &str, key: &[u8; KEY_LEN]) -> bool {
+        let now = unix_now();
+        read_lock(&self.profiles).iter().any(|device| {
+            device.id == device_id
+                && !device.is_expired(now)
+                && constant_time_eq(&device.handshake_key(), key)
+        })
+    }
+
+    fn login_retry_after(&self, ip: IpAddr) -> Option<u64> {
+        let now = Instant::now();
+        let failures = mutex_lock(&self.login_failures);
+        let entry = failures.get(&ip)?;
+        if entry.locked_until > now {
+            let wait = entry.locked_until.saturating_duration_since(now);
+            Some(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+        } else {
+            None
+        }
+    }
+
+    fn record_login_failure(&self, ip: IpAddr) -> u64 {
+        let now = Instant::now();
+        let mut failures = mutex_lock(&self.login_failures);
+        if failures.len() >= LOGIN_TRACK_MAX && !failures.contains_key(&ip) {
+            failures.retain(|_, entry| {
+                entry.locked_until > now
+                    || now.saturating_duration_since(entry.last_failure)
+                        < Duration::from_secs(LOGIN_IDLE_SECS)
+            });
+            while failures.len() >= LOGIN_TRACK_MAX {
+                let oldest = failures
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_failure)
+                    .map(|(key, _)| *key);
+                match oldest {
+                    Some(oldest) => {
+                        failures.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+        }
+        let entry = failures.entry(ip).or_insert(LoginThrottle {
+            failures: 0,
+            last_failure: now,
+            locked_until: now,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure = now;
+        entry.locked_until = now + login_backoff(entry.failures);
+        let wait = entry.locked_until.saturating_duration_since(now);
+        wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+    }
+
+    fn record_login_success(&self, ip: IpAddr) {
+        mutex_lock(&self.login_failures).remove(&ip);
+    }
+
     /// Rotates one device's access key. The setup URL stays the same, so the
-    /// device only needs to refresh its Remote profile.
+    /// device only needs to refresh its Remote profile. Active relayed
+    /// connections using the old key are closed immediately.
     fn rotate_device(&self, id: &str) -> Result<(), String> {
         let new_password = random_password()?;
         let new_key = String::from_utf8_lossy(&password_key(&new_password)).into_owned();
-        {
+        let now = unix_now();
+        let previous = {
             let mut profiles = write_lock(&self.profiles);
             let Some(device) = profiles.iter_mut().find(|device| device.id == id) else {
                 return Err("no such device".into());
             };
+            let previous = (device.password.clone(), device.key.clone(), device.expires_at);
             device.password = Some(new_password.clone());
             device.key = new_key;
-        }
+            if self.device_ttl_secs.is_some() {
+                device.expires_at = self.new_expiry(now);
+            }
+            previous
+        };
         if let Err(error) = self.save_profiles() {
+            if let Some(device) = write_lock(&self.profiles)
+                .iter_mut()
+                .find(|device| device.id == id)
+            {
+                device.password = previous.0;
+                device.key = previous.1;
+                device.expires_at = previous.2;
+            }
             return Err(format!("could not save the devices file: {error}"));
         }
+        self.bump_profiles_revision();
         let name = read_lock(&self.profiles)
             .iter()
             .find(|device| device.id == id)
@@ -552,8 +717,61 @@ impl AppState {
                     .map_err(|error| error.to_string())?;
             }
         }
-        self.push_activity("info", format!("Access key rotated for '{name}'"));
+        self.push_activity(
+            "info",
+            format!("Access key rotated for '{name}'; active connections closed"),
+        );
         Ok(())
+    }
+
+    /// Replaces every device's access key and closes all active connections.
+    fn revoke_all_devices(&self) -> Result<usize, String> {
+        let old = read_lock(&self.profiles).clone();
+        if old.is_empty() {
+            return Ok(0);
+        }
+        let now = unix_now();
+        let mut replacements = Vec::with_capacity(old.len());
+        for _ in &old {
+            let password = random_password()?;
+            let key = String::from_utf8_lossy(&password_key(&password)).into_owned();
+            let expires_at = if self.device_ttl_secs.is_some() {
+                self.new_expiry(now)
+            } else {
+                None
+            };
+            replacements.push((password, key, expires_at));
+        }
+        let first_password = replacements[0].0.clone();
+        {
+            let mut profiles = write_lock(&self.profiles);
+            for (device, (password, key, expires_at)) in profiles.iter_mut().zip(replacements) {
+                device.password = Some(password);
+                device.key = key;
+                if self.device_ttl_secs.is_some() {
+                    device.expires_at = expires_at;
+                }
+            }
+        }
+        if let Err(error) = self.save_profiles() {
+            *write_lock(&self.profiles) = old;
+            return Err(format!("could not save the devices file: {error}"));
+        }
+        self.bump_profiles_revision();
+        if let Some(path) = &self.write_singbox {
+            let host = {
+                let info = read_lock(&self.info);
+                info.public_url.trim_start_matches("https://").to_string()
+            };
+            write_singbox_config(path, &host, &first_password)
+                .map_err(|error| error.to_string())?;
+        }
+        let count = old.len();
+        self.push_activity(
+            "info",
+            format!("All {count} device key(s) revoked; active connections closed"),
+        );
+        Ok(count)
     }
 
     fn remove_device(&self, id: &str) -> Result<(), String> {
@@ -572,8 +790,13 @@ impl AppState {
             write_lock(&self.profiles).push(removed);
             return Err(format!("could not save the devices file: {error}"));
         }
+        self.bump_profiles_revision();
         mutex_lock(&self.device_stats).remove(id);
-        self.push_activity("info", format!("Device '{}' removed", removed.name));
+        mutex_lock(&self.expired_devices).remove(id);
+        self.push_activity(
+            "info",
+            format!("Device '{}' removed; active connections closed", removed.name),
+        );
         Ok(())
     }
 
@@ -616,9 +839,46 @@ impl AppState {
         });
     }
 
+    /// Detects devices whose key has just expired, records it once and bumps
+    /// the revision so active connections authenticated with that key close.
+    fn check_expired_devices(&self) {
+        let now = unix_now();
+        let expired_now: HashSet<String> = read_lock(&self.profiles)
+            .iter()
+            .filter(|device| device.is_expired(now))
+            .map(|device| device.id.clone())
+            .collect();
+        let newly_expired: Vec<String> = {
+            let mut seen = mutex_lock(&self.expired_devices);
+            let newly: Vec<String> = expired_now
+                .iter()
+                .filter(|id| !seen.contains(*id))
+                .cloned()
+                .collect();
+            *seen = expired_now;
+            newly
+        };
+        if newly_expired.is_empty() {
+            return;
+        }
+        let names: Vec<String> = read_lock(&self.profiles)
+            .iter()
+            .filter(|device| newly_expired.contains(&device.id))
+            .map(|device| device.name.clone())
+            .collect();
+        self.bump_profiles_revision();
+        for name in names {
+            self.push_activity(
+                "info",
+                format!("Access key expired for '{name}'; active connections closed"),
+            );
+        }
+    }
+
     /// Takes one graph sample: current connection/device counts and the bytes
     /// relayed since the previous sample.
     fn sample_traffic(&self) {
+        self.check_expired_devices();
         let up = self.bytes_up.load(Ordering::Relaxed);
         let down = self.bytes_down.load(Ordering::Relaxed);
         let (prev_up, prev_down) = {
@@ -830,6 +1090,43 @@ async fn real_main() -> Result<(), AnyError> {
             eprintln!("oxidetunnel: warning: the dashboard password is shorter than 8 characters");
         }
     }
+    let ui_cert = args
+        .ui_cert
+        .or_else(|| env_nonempty("OXIDETUNNEL_UI_CERT").map(PathBuf::from));
+    let ui_key = args
+        .ui_key
+        .or_else(|| env_nonempty("OXIDETUNNEL_UI_KEY").map(PathBuf::from));
+    if ui_cert.is_some() != ui_key.is_some() {
+        return Err(
+            "--ui-cert and --ui-key must be given together (or OXIDETUNNEL_UI_CERT / OXIDETUNNEL_UI_KEY)"
+                .into(),
+        );
+    }
+    let ui_tls = args
+        .ui_tls
+        .or(parse_bool_env("OXIDETUNNEL_UI_TLS")?)
+        .unwrap_or(false)
+        || ui_cert.is_some();
+    let ttl_days = match args.device_ttl_days {
+        Some(days) => days,
+        None => env_nonempty("OXIDETUNNEL_DEVICE_TTL_DAYS")
+            .map(|raw| {
+                raw.trim()
+                    .parse::<u64>()
+                    .map_err(|_| "OXIDETUNNEL_DEVICE_TTL_DAYS must be a non-negative number".to_string())
+            })
+            .transpose()?
+            .unwrap_or(0),
+    };
+    let device_ttl_secs = if ttl_days == 0 {
+        None
+    } else {
+        Some(
+            ttl_days
+                .checked_mul(86_400)
+                .ok_or("--device-ttl-days is too large")?,
+        )
+    };
 
     run(RunOptions {
         listen,
@@ -841,6 +1138,10 @@ async fn real_main() -> Result<(), AnyError> {
         api,
         ui,
         ui_password,
+        ui_tls,
+        ui_cert,
+        ui_key,
+        device_ttl_secs,
         open_browser,
         write_singbox: args.write_singbox,
         no_qr: args.no_qr,
@@ -874,17 +1175,23 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         .unwrap_or_else(|| DEFAULT_API.to_string());
 
     if options.local_only {
+        let now = unix_now();
         let local_profile = DeviceProfile {
             id: random_device_id()?,
             name: options.name.clone(),
             password: options.password_plain.clone(),
             key: String::from_utf8_lossy(&options.key).into_owned(),
             token: None,
-            created_at: unix_now(),
+            created_at: now,
+            expires_at: options.device_ttl_secs.map(|secs| now.saturating_add(secs)),
         };
         let state = Arc::new(AppState {
             name: options.name.clone(),
             ui_password: options.ui_password.clone(),
+            profiles_revision: watch::channel(0u64).0,
+            login_failures: Mutex::new(HashMap::new()),
+            device_ttl_secs: options.device_ttl_secs,
+            expired_devices: Mutex::new(HashSet::new()),
             enabled: watch::channel(true).0,
             routes: RwLock::new(Routes::new()),
             tunnel: RwLock::new(None),
@@ -918,7 +1225,14 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         let accept_state = Arc::clone(&state);
         tokio::spawn(async move { accept_loop(listener, accept_state).await });
         if let Some(ui_addr) = options.ui {
-            spawn_ui(ui_addr, &state, options.open_browser)?;
+            spawn_ui(
+                ui_addr,
+                &state,
+                options.open_browser,
+                options.ui_tls,
+                options.ui_cert.as_deref(),
+                options.ui_key.as_deref(),
+            )?;
         }
         println!("oxidetunnel: --local-only: not connecting to OpenTunnel; press Ctrl+C to stop");
         let _ = tokio::signal::ctrl_c().await;
@@ -1015,13 +1329,15 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         } else {
             None
         };
+        let now = unix_now();
         let device = DeviceProfile {
             id: random_device_id()?,
             name: options.name.clone(),
             password: options.password_plain.clone(),
             key: String::from_utf8_lossy(&options.key).into_owned(),
             token,
-            created_at: unix_now(),
+            created_at: now,
+            expires_at: options.device_ttl_secs.map(|secs| now.saturating_add(secs)),
         };
         profiles.push(device);
         save_devices_file(&profiles_path, &profiles)?;
@@ -1035,6 +1351,10 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
     let state = Arc::new(AppState {
         name: options.name.clone(),
         ui_password: options.ui_password.clone(),
+        profiles_revision: watch::channel(0u64).0,
+        login_failures: Mutex::new(HashMap::new()),
+        device_ttl_secs: options.device_ttl_secs,
+        expired_devices: Mutex::new(HashSet::new()),
         enabled: watch::channel(true).0,
         routes: RwLock::new(routes.clone()),
         tunnel: RwLock::new(None),
@@ -1073,7 +1393,14 @@ async fn run(options: RunOptions) -> Result<(), AnyError> {
         tokio::spawn(async move { setup_accept_loop(listener, setup_state).await });
     }
     if let Some(ui_addr) = options.ui {
-        spawn_ui(ui_addr, &state, options.open_browser)?;
+        spawn_ui(
+            ui_addr,
+            &state,
+            options.open_browser,
+            options.ui_tls,
+            options.ui_cert.as_deref(),
+            options.ui_key.as_deref(),
+        )?;
     }
 
     let tunnel = Arc::new(client.connect(&options.profile, routes)?);
@@ -1269,13 +1596,112 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
     }
 }
 
+/// This computer's hostname, when it is safe to place in a certificate or
+/// compare against a Host header.
+fn machine_hostname() -> Option<String> {
+    env_nonempty("COMPUTERNAME")
+        .or_else(|| env_nonempty("HOSTNAME"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 253
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        })
+}
+
+#[allow(deprecated)] // ring provider is intentional (no aws-lc build dependency)
+fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, AnyError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|error| format!("cannot read certificate {}: {error}", cert_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("invalid certificate {}: {error}", cert_path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("certificate {} contains no certificates", cert_path.display()).into());
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|error| format!("cannot read private key {}: {error}", key_path.display()))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("cannot configure TLS: {error}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|error| format!("invalid dashboard TLS certificate or key: {error}"))?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Loads the persisted self-signed dashboard certificate, generating it on
+/// first use. The private key is kept mode 0600 on Unix.
+fn load_or_create_self_signed_cert() -> Result<(PathBuf, PathBuf), AnyError> {
+    let dir = opentunnel_data_root().join("dashboard-tls");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    if cert_path.is_file() && key_path.is_file() {
+        return Ok((cert_path, key_path));
+    }
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut sans = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    if let Some(host) = machine_hostname() {
+        if !sans.iter().any(|entry| entry.eq_ignore_ascii_case(&host)) {
+            sans.push(host);
+        }
+    }
+    let generated = rcgen::generate_simple_self_signed(sans)
+        .map_err(|error| format!("cannot generate a self-signed dashboard certificate: {error}"))?;
+    fs::write(&cert_path, generated.cert.pem())?;
+    fs::write(&key_path, generated.signing_key.serialize_pem())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok((cert_path, key_path))
+}
+
 /// Starts the localhost dashboard and, unless disabled, opens it in a browser.
-fn spawn_ui(ui_addr: SocketAddr, state: &Arc<AppState>, open_browser: bool) -> Result<String, AnyError> {
+fn spawn_ui(
+    ui_addr: SocketAddr,
+    state: &Arc<AppState>,
+    open_browser: bool,
+    ui_tls: bool,
+    ui_cert: Option<&Path>,
+    ui_key: Option<&Path>,
+) -> Result<String, AnyError> {
     if !ui_addr.ip().is_loopback() && state.ui_password.is_none() {
         return Err(format!(
             "refusing to serve the dashboard on non-loopback address {ui_addr} without a login: pass --ui-password <PW> (or set OXIDETUNNEL_UI_PASSWORD), or keep --ui on 127.0.0.1 and reach it through an SSH tunnel"
         )
         .into());
+    }
+    let (acceptor, cert_info) = if ui_tls || ui_cert.is_some() {
+        let (cert_path, key_path, self_signed) = match (ui_cert, ui_key) {
+            (Some(cert), Some(key)) => (cert.to_path_buf(), key.to_path_buf(), false),
+            _ => {
+                let (cert, key) = load_or_create_self_signed_cert()?;
+                (cert, key, true)
+            }
+        };
+        let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
+        (Some(acceptor), Some((cert_path, self_signed)))
+    } else {
+        (None, None)
+    };
+    let use_tls = acceptor.is_some();
+    if !use_tls && !ui_addr.ip().is_loopback() {
+        eprintln!(
+            "oxidetunnel: WARNING: serving the dashboard on {ui_addr} over plaintext HTTP; the login and access keys cross the network unencrypted. Add --ui-tls (or OXIDETUNNEL_UI_TLS=1) to enable HTTPS."
+        );
     }
     let listener = std::net::TcpListener::bind(ui_addr)
         .map_err(|error| format!("cannot listen for the dashboard on {ui_addr}: {error}"))?;
@@ -1283,18 +1709,27 @@ fn spawn_ui(ui_addr: SocketAddr, state: &Arc<AppState>, open_browser: bool) -> R
     let bound = listener.local_addr()?;
     let listener = TcpListener::from_std(listener)?;
     let ui_state = Arc::clone(state);
-    tokio::spawn(async move { ui_accept_loop(listener, ui_state).await });
+    tokio::spawn(async move { ui_accept_loop(listener, ui_state, acceptor).await });
     // An unspecified bind (0.0.0.0 / ::) is opened locally via loopback.
     let open_host = if bound.ip().is_unspecified() {
         format!("127.0.0.1:{}", bound.port())
     } else {
         bound.to_string()
     };
-    let url = format!("http://{open_host}/");
+    let scheme = if use_tls { "https" } else { "http" };
+    let url = format!("{scheme}://{open_host}/");
     println!("oxidetunnel: dashboard on {url}");
+    if let Some((cert_path, self_signed)) = &cert_info {
+        if *self_signed {
+            println!(
+                "oxidetunnel: dashboard uses a self-signed TLS certificate ({}); the browser will ask you to accept it the first time",
+                cert_path.display()
+            );
+        }
+    }
     if bound.ip().is_unspecified() {
         println!(
-            "oxidetunnel: dashboard also reachable at http://<this-pc-lan-ip>:{}/ from other devices{}",
+            "oxidetunnel: dashboard also reachable at {scheme}://<this-pc-lan-ip>:{}/ from other devices{}",
             bound.port(),
             if state.ui_password.is_some() {
                 " (HTTP Basic login required: any username + the dashboard password)"
@@ -1447,9 +1882,15 @@ async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    // Snapshot the device keys: adding, rotating or removing a device applies
-    // to new connections only.
-    let profiles = read_lock(&state.profiles).clone();
+    // Subscribe before snapshotting keys so any rotate/remove/revoke/expiry
+    // during or after the handshake bumps the revision and reaches the relay.
+    let mut revision_rx = state.profiles_revision.subscribe();
+    let now = unix_now();
+    let profiles: Vec<DeviceProfile> = read_lock(&state.profiles)
+        .iter()
+        .filter(|device| !device.is_expired(now))
+        .cloned()
+        .collect();
     let keys: Vec<[u8; KEY_LEN]> = profiles
         .iter()
         .map(DeviceProfile::handshake_key)
@@ -1478,10 +1919,20 @@ async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
     let Some(profile) = profiles.get(index) else {
         return;
     };
+    let device_id = profile.id.clone();
+    let device_key = profile.handshake_key();
+    // Revalidate after the handshake: the key may have been rotated, removed,
+    // revoked or expired while the handshake bytes were in flight.
+    if !state.device_key_is_current(&device_id, &device_key) {
+        let message = format!("device '{}' key was revoked during handshake", profile.name);
+        eprintln!("oxidetunnel: [local exit {local_peer}] {message}");
+        state.push_activity("error", message);
+        return;
+    }
     let peer = visitor_ip.clone().unwrap_or_else(|| local_peer.clone());
     // Authenticated connection: count it against this device profile until the
     // guard drops at the end of the function.
-    let _device_guard = state.begin_device_connection(&profile.id, visitor_ip.as_deref());
+    let _device_guard = state.begin_device_connection(&device_id, visitor_ip.as_deref());
     let device_name = profile.name.clone();
 
     if request.command != CMD_TCP {
@@ -1537,12 +1988,20 @@ async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
         write_bytes: Arc::clone(&state.bytes_down),
     };
     // Switching the VPN off aborts every connection that is being relayed.
+    // Rotating/removing/revoking this device (or expiry) aborts its connections
+    // immediately as well.
     let result = tokio::select! {
         result = tokio::io::copy_bidirectional(&mut counted_inbound, &mut outbound) => result,
         _ = enabled_rx.wait_for(|enabled| !*enabled) => Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
             "VPN turned off",
         )),
+        _ = wait_for_device_revocation(&state, &mut revision_rx, &device_id, &device_key) => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "device key revoked, removed or expired",
+            ))
+        }
     };
 
     state.active_connections.fetch_sub(1, Ordering::Relaxed);
@@ -1556,6 +2015,25 @@ async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
             let message = format!("{target_text} relay error: {error}");
             eprintln!("oxidetunnel: [local exit {peer}] {message}");
             state.push_activity("error", format!("[{device_name}] {message}"));
+        }
+    }
+}
+
+/// Resolves once the given device no longer holds the supplied key (rotated,
+/// removed, revoke-all, or expired). Revision bumps for other devices wake the
+/// loop but do not end this connection.
+async fn wait_for_device_revocation(
+    state: &AppState,
+    revision_rx: &mut watch::Receiver<u64>,
+    device_id: &str,
+    device_key: &[u8; KEY_LEN],
+) {
+    loop {
+        if revision_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if !state.device_key_is_current(device_id, device_key) {
+            return;
         }
     }
 }
@@ -1654,7 +2132,7 @@ async fn write_http_response<W>(
     W: AsyncWrite + Unpin,
 {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: {DASHBOARD_CSP}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).await;
@@ -1754,12 +2232,139 @@ async fn handle_setup_connection(stream: TcpStream, state: Arc<AppState>) {
 // Dashboard server
 // ---------------------------------------------------------------------------
 
-async fn ui_accept_loop(listener: TcpListener, state: Arc<AppState>) {
+/// Removes an optional :port from a Host header and lowercases the host.
+fn strip_host_port(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if !(after.is_empty() || (after.starts_with(':') && after[1..].chars().all(|c| c.is_ascii_digit()))) {
+            return None;
+        }
+        return Some(host.to_ascii_lowercase());
+    }
+    if trimmed.matches(':').count() > 1 {
+        return trimmed
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string().to_ascii_lowercase());
+    }
+    let (host, port) = match trimmed.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (trimmed, None),
+    };
+    if host.is_empty() || port.is_some_and(|port| !port.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// DNS-rebinding protection: only accept IP literals, localhost, this
+/// machine's hostname, or single-label LAN names in the Host header. Public
+/// dotted domains are refused even if they resolve to this machine.
+fn host_header_allowed(host_header: &str) -> bool {
+    let Some(host) = strip_host_port(host_header) else {
+        return false;
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Some(name) = machine_hostname() {
+        let name = name.to_ascii_lowercase();
+        if host == name || host == format!("{name}.local") {
+            return true;
+        }
+    }
+    !host.contains('.')
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn origin_matches_host(request: &HttpRequest) -> bool {
+    let Some(origin) = request.header("origin") else {
+        return true;
+    };
+    let Some(host) = request.header("host") else {
+        return false;
+    };
+    let origin = origin.trim().to_ascii_lowercase();
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() || rest.contains(['/', '?', '#']) {
+        return false;
+    }
+    rest == host.trim().to_ascii_lowercase()
+}
+
+/// Validates Host, Origin and Fetch Metadata before authentication or routing.
+fn validate_dashboard_request(request: &HttpRequest) -> Result<(), (&'static str, &'static str)> {
+    let Some(host) = request.header("host") else {
+        return Err(("400 Bad Request", "missing Host header"));
+    };
+    if !host_header_allowed(host) {
+        return Err((
+            "400 Bad Request",
+            "dashboard Host header is not a local address",
+        ));
+    }
+    if !origin_matches_host(request) {
+        return Err(("403 Forbidden", "Origin does not match Host"));
+    }
+    if let Some(site) = request.header("sec-fetch-site") {
+        let site = site.trim().to_ascii_lowercase();
+        if !matches!(site.as_str(), "same-origin" | "same-site" | "none") {
+            return Err(("403 Forbidden", "cross-site request rejected"));
+        }
+    }
+    Ok(())
+}
+
+async fn ui_accept_loop(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    acceptor: Option<TlsAcceptor>,
+) {
     loop {
         match listener.accept().await {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
                 let state = Arc::clone(&state);
-                tokio::spawn(async move { handle_ui_connection(stream, state).await });
+                let acceptor = acceptor.clone();
+                let peer_ip = peer.ip();
+                tokio::spawn(async move {
+                    match acceptor {
+                        Some(acceptor) => {
+                            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(stream)) => {
+                                    handle_ui_connection(stream, state, peer_ip).await;
+                                }
+                                Ok(Err(error)) => eprintln!(
+                                    "oxidetunnel: dashboard TLS handshake failed from {peer_ip}: {error}"
+                                ),
+                                Err(_) => eprintln!(
+                                    "oxidetunnel: dashboard TLS handshake timed out from {peer_ip}"
+                                ),
+                            }
+                        }
+                        None => handle_ui_connection(stream, state, peer_ip).await,
+                    }
+                });
             }
             Err(error) => {
                 eprintln!("oxidetunnel: dashboard listener accept failed: {error}");
@@ -1793,29 +2398,61 @@ fn ui_authorized(request: &HttpRequest, expected_password: Option<&str>) -> bool
     constant_time_eq(&decoded[separator + 1..], expected.as_bytes())
 }
 
-async fn handle_ui_connection(mut stream: TcpStream, state: Arc<AppState>) {
-    let _ = stream.set_nodelay(true);
+async fn handle_ui_connection<S>(mut stream: S, state: Arc<AppState>, peer_ip: IpAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Requests from this computer (loopback) never need the login: that is how
     // the desktop app window and local browsers open the dashboard. Devices on
     // the network do need it when it is set.
-    let from_loopback = stream
-        .peer_addr()
-        .map(|address| address.ip().is_loopback())
-        .unwrap_or(false);
+    let from_loopback = peer_ip.is_loopback();
     let Some(request) = read_http_request(&mut stream).await else {
         return;
     };
-    if !from_loopback && !ui_authorized(&request, state.ui_password.as_deref()) {
+    if let Err((status, message)) = validate_dashboard_request(&request) {
+        let body = serde_json::json!({ "ok": false, "error": message }).to_string();
         write_http_response(
             stream,
-            "401 Unauthorized",
-            "text/plain; charset=utf-8",
-            b"login required\n",
+            status,
+            "application/json; charset=utf-8",
+            body.as_bytes(),
             false,
-            "WWW-Authenticate: Basic realm=\"oxidetunnel\"\r\n",
+            "",
         )
         .await;
         return;
+    }
+    if !from_loopback && state.ui_password.is_some() {
+        if let Some(retry_after) = state.login_retry_after(peer_ip) {
+            let extra = format!("Retry-After: {retry_after}\r\n");
+            write_http_response(
+                stream,
+                "429 Too Many Requests",
+                "text/plain; charset=utf-8",
+                b"too many failed login attempts\n",
+                false,
+                &extra,
+            )
+            .await;
+            return;
+        }
+        if !ui_authorized(&request, state.ui_password.as_deref()) {
+            let retry_after = state.record_login_failure(peer_ip);
+            let extra = format!(
+                "WWW-Authenticate: Basic realm=\"oxidetunnel\"\r\nRetry-After: {retry_after}\r\n"
+            );
+            write_http_response(
+                stream,
+                "401 Unauthorized",
+                "text/plain; charset=utf-8",
+                b"login required\n",
+                false,
+                &extra,
+            )
+            .await;
+            return;
+        }
+        state.record_login_success(peer_ip);
     }
     let head_only = request.method == "HEAD";
 
@@ -1841,7 +2478,11 @@ async fn handle_ui_connection(mut stream: TcpStream, state: Arc<AppState>) {
 
     let device_post = matches!(
         request.path.as_str(),
-        "/api/devices" | "/api/devices/rename" | "/api/devices/rotate" | "/api/devices/remove"
+        "/api/devices"
+            | "/api/devices/rename"
+            | "/api/devices/rotate"
+            | "/api/devices/remove"
+            | "/api/devices/revoke-all"
     ) && request.method == "POST";
     let csrf_ok = request.header("x-oxidetunnel") == Some("1");
     if device_post {
@@ -1871,6 +2512,7 @@ async fn handle_ui_connection(mut stream: TcpStream, state: Arc<AppState>) {
             "/api/devices/remove" => json_field(&request, "id")
                 .ok_or_else(|| "missing device id".to_string())
                 .and_then(|id| state.remove_device(&id)),
+            "/api/devices/revoke-all" => state.revoke_all_devices().map(|_| ()),
             _ => unreachable!(),
         };
         let (status, body): (&str, Vec<u8>) = match result {
@@ -1991,6 +2633,7 @@ fn status_json(state: &AppState) -> String {
             .collect()
     };
     let profiles = read_lock(&state.profiles).clone();
+    let now = unix_now();
     let stats = mutex_lock(&state.device_stats).clone();
     let (active_devices, devices): (usize, Vec<serde_json::Value>) = {
         let mut active = 0usize;
@@ -2013,6 +2656,8 @@ fn status_json(state: &AppState) -> String {
                     "last_seen": entry.last_seen,
                     "last_ip": entry.last_ip,
                     "created_at": device.created_at,
+                    "expires_at": device.expires_at,
+                    "expired": device.is_expired(now),
                 })
             })
             .collect();
@@ -2089,6 +2734,7 @@ fn status_json(state: &AppState) -> String {
         "started_at": started_at,
         "active_connections": state.active_connections.load(Ordering::Relaxed),
         "active_devices": active_devices,
+        "device_ttl_secs": state.device_ttl_secs,
         "devices": devices,
         "visitors": visitors,
         "traffic": traffic,
@@ -2288,6 +2934,10 @@ mod tests {
         Arc::new(AppState {
             name: "home".into(),
             ui_password: None,
+            profiles_revision: watch::channel(0u64).0,
+            login_failures: Mutex::new(HashMap::new()),
+            device_ttl_secs: None,
+            expired_devices: Mutex::new(HashSet::new()),
             enabled: watch::channel(true).0,
             routes: RwLock::new(Routes::new()),
             tunnel: RwLock::new(None),
@@ -2298,6 +2948,7 @@ mod tests {
                 key: String::from_utf8_lossy(&password_key("old-password")).into_owned(),
                 token: Some("0123456789abcdef0123456789abcdef".into()),
                 created_at: 0,
+                expires_at: None,
             }]),
             profiles_file: None,
             setup_base: Some("https://vpn-setup.abc.opentunnel.xyz".into()),
@@ -2797,5 +3448,129 @@ mod tests {
         assert_eq!(request.path, "/api/rotate-password");
         assert_eq!(request.header("x-oxidetunnel"), Some("1"));
         assert_eq!(request.header("missing"), None);
+    }
+
+    fn dashboard_request(headers: &[(&str, &str)]) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: "/api/status".into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dashboard_request_validation_blocks_dns_rebinding_and_cross_site_requests() {
+        let good = dashboard_request(&[("Host", "127.0.0.1:8787")]);
+        assert!(validate_dashboard_request(&good).is_ok());
+
+        let local_name = dashboard_request(&[("Host", "localhost:8787"), ("Origin", "http://localhost:8787")]);
+        assert!(validate_dashboard_request(&local_name).is_ok());
+
+        let lan_ip = dashboard_request(&[("Host", "192.168.1.20:8787")]);
+        assert!(validate_dashboard_request(&lan_ip).is_ok());
+
+        let single_label = dashboard_request(&[("Host", "homeserver:8787")]);
+        assert!(validate_dashboard_request(&single_label).is_ok());
+
+        let ipv6 = dashboard_request(&[("Host", "[::1]:8787")]);
+        assert!(validate_dashboard_request(&ipv6).is_ok());
+
+        assert_eq!(
+            validate_dashboard_request(&dashboard_request(&[("Host", "attacker.example.com")])),
+            Err(("400 Bad Request", "dashboard Host header is not a local address"))
+        );
+        assert_eq!(
+            validate_dashboard_request(&dashboard_request(&[])),
+            Err(("400 Bad Request", "missing Host header"))
+        );
+        let bad_origin = dashboard_request(&[("Host", "127.0.0.1:8787"), ("Origin", "https://attacker.example.com")]);
+        assert_eq!(
+            validate_dashboard_request(&bad_origin),
+            Err(("403 Forbidden", "Origin does not match Host"))
+        );
+        let null_origin = dashboard_request(&[("Host", "127.0.0.1:8787"), ("Origin", "null")]);
+        assert!(validate_dashboard_request(&null_origin).is_err());
+        let cross_site = dashboard_request(&[("Host", "127.0.0.1:8787"), ("Sec-Fetch-Site", "cross-site")]);
+        assert_eq!(
+            validate_dashboard_request(&cross_site),
+            Err(("403 Forbidden", "cross-site request rejected"))
+        );
+        let same_origin = dashboard_request(&[("Host", "127.0.0.1:8787"), ("Sec-Fetch-Site", "same-origin")]);
+        assert!(validate_dashboard_request(&same_origin).is_ok());
+    }
+
+    #[test]
+    fn login_throttle_locks_with_backoff_and_resets_on_success() {
+        let state = test_state();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(state.login_retry_after(ip).is_none());
+
+        let first = state.record_login_failure(ip);
+        assert!(first <= 1);
+        assert!(state.login_retry_after(ip).is_some());
+
+        // Further failures escalate the backoff, capped at 300 seconds.
+        let mut last = first;
+        for _ in 0..12 {
+            last = state.record_login_failure(ip);
+        }
+        assert!(last >= 299 && last <= 300, "expected capped backoff, got {last}");
+        assert!(state.login_retry_after(ip).is_some());
+
+        state.record_login_success(ip);
+        assert!(state.login_retry_after(ip).is_none());
+
+        // A failure after a reset starts again from a short lockout.
+        let reset = state.record_login_failure(ip);
+        assert!(reset <= 1);
+    }
+
+    #[test]
+    fn revocation_detects_rotate_remove_revoke_all_and_expiry() {
+        let state = test_state();
+        let old_key = read_lock(&state.profiles)[0].handshake_key();
+        assert!(state.device_key_is_current("dev00001", &old_key));
+        let revision = |state: &Arc<AppState>| *state.profiles_revision.borrow();
+
+        let before = revision(&state);
+        state.rotate_device("dev00001").unwrap();
+        assert!(!state.device_key_is_current("dev00001", &old_key));
+        assert!(revision(&state) > before);
+        let rotated_key = read_lock(&state.profiles)[0].handshake_key();
+        assert!(state.device_key_is_current("dev00001", &rotated_key));
+
+        let tablet = state.add_device("tablet").unwrap();
+        let tablet_key = tablet.handshake_key();
+        let before = revision(&state);
+        state.remove_device(&tablet.id).unwrap();
+        assert!(!state.device_key_is_current(&tablet.id, &tablet_key));
+        assert!(revision(&state) > before);
+
+        let before = revision(&state);
+        let count = state.revoke_all_devices().unwrap();
+        assert_eq!(count, 1);
+        assert!(!state.device_key_is_current("dev00001", &rotated_key));
+        assert!(revision(&state) > before);
+        let new_key = read_lock(&state.profiles)[0].handshake_key();
+        assert!(state.device_key_is_current("dev00001", &new_key));
+
+        // An expired key is no longer current, and the sampler bumps the
+        // revision so active connections are closed.
+        {
+            let mut profiles = write_lock(&state.profiles);
+            profiles[0].expires_at = Some(unix_now().saturating_sub(1));
+        }
+        assert!(!state.device_key_is_current("dev00001", &new_key));
+        let before = revision(&state);
+        state.sample_traffic();
+        assert!(revision(&state) > before);
+        let value: serde_json::Value = serde_json::from_str(&status_json(&state)).unwrap();
+        assert_eq!(value["devices"][0]["expired"], true);
+        assert!(value["devices"][0]["expires_at"].is_number());
+        assert!(value["device_ttl_secs"].is_null());
     }
 }

@@ -36,7 +36,13 @@ QR codes stay hidden until you reveal one.</sub>
   button, or the local API; off unclaims the route and cuts active connections.
 - **Dashboard** — tunnel status, named devices with real active connection counts, visitor
   networks grouped by IP prefix, live traffic and connection graphs, LAN devices
-  (ARP/neighbor cache), per-device key rotation, activity log. Terminal-style UI.
+  (ARP/neighbor cache), per-device key rotation/removal, revoke-all, optional key expiry,
+  activity log. Terminal-style UI. Loopback-only by default; optional HTTPS with a
+  self-signed or custom certificate, login throttling, and Host/Origin checks.
+- **Immediate revocation** — rotating a key, removing a device, revoking all keys, or a key
+  reaching its expiry closes that device's active relayed connections right away.
+- **Signed updates** — release assets and `SHA256SUMS` carry Ed25519 signatures verified
+  before install, in addition to SHA-256 digest checks.
 - **TCP only** — no UDP (QUIC/HTTP3 falls back to TCP; games/VoIP over UDP won't work).
 
 ## Built on / runs on
@@ -71,8 +77,9 @@ The installer is per-user (no admin rights):
   exits; can be unticked in the installer).
 
 **Updates:** the app checks GitHub Releases at launch and the tray menu has **Check for
-updates…**. If a newer release exists it downloads the installer, verifies its SHA-256 against
-the release digest, installs it silently, and reopens the app.
+updates…**. If a newer release exists it downloads the installer and its `.sig`, verifies the
+Ed25519 signature and SHA-256 digest, installs it silently, and reopens the app. Unsigned or
+tampered downloads are refused before execution.
 
 Config: `%APPDATA%\oxidetunnel\oxidetunnel.env` · logs: `%LOCALAPPDATA%\oxidetunnel\` ·
 restart service: `Stop-ScheduledTask oxidetunnel; Start-ScheduledTask oxidetunnel` · uninstall
@@ -85,7 +92,7 @@ For a normal Ubuntu/Debian desktop (no Rust needed). Download
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
 
 ```bash
-sudo apt install ./oxidetunnel_0.3.3_amd64.deb
+sudo apt install ./oxidetunnel_0.4.0_amd64.deb
 ```
 
 (or double-click it in *Files*). The package:
@@ -109,14 +116,20 @@ To open the dashboard from another device on the LAN, add to
 
 ```env
 OXIDETUNNEL_UI=0.0.0.0:8787
+OXIDETUNNEL_UI_TLS=1
 OXIDETUNNEL_UI_PASSWORD=<a strong password>
 ```
 
-then `systemctl --user restart oxidetunnel-user` and `sudo ufw allow 8787/tcp`.
+then `systemctl --user restart oxidetunnel-user` and `sudo ufw allow 8787/tcp`. With
+`OXIDETUNNEL_UI_TLS=1` the dashboard uses HTTPS with a persisted self-signed certificate
+(accept the browser warning), or set `OXIDETUNNEL_UI_CERT` and `OXIDETUNNEL_UI_KEY` to PEM
+files for a trusted certificate. Plain HTTP on a LAN is supported with `OXIDETUNNEL_UI_TLS=0`
+but sends the password unencrypted, so prefer TLS.
 
-**Updates:** `sudo oxidetunnel --update` downloads the latest `.deb`, verifies its SHA-256
-against the release digest, and installs it with `apt` (or download and `sudo apt install
-./oxidetunnel_*.deb` again). For an always-on headless server use the server installer below.
+**Updates:** `sudo oxidetunnel --update` downloads the latest `.deb` and its `.sig`, verifies
+the Ed25519 signature and SHA-256 digest, and installs it with `apt` (or download and
+`sudo apt install ./oxidetunnel_*.deb` again). For an always-on headless server use the server
+installer below.
 
 ## Install — Ubuntu / Debian server
 
@@ -133,25 +146,33 @@ Common options (anything after `--` is passed to `install.sh`):
 # phone profile / dashboard label "home"
 curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home
 
-# also serve the dashboard on the LAN at 0.0.0.0:8787; a login password is generated,
-# printed, and the UFW port is opened when UFW is active
+# also serve the dashboard on the LAN at 0.0.0.0:8787; HTTPS with a self-signed cert
+# and a login password are set up, and the UFW port is opened when UFW is active
 curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --name home --lan
+
+# use your own trusted certificate instead of the self-signed one
+curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --lan --ui-cert /etc/ssl/oxidetunnel/fullchain.pem --ui-key /etc/ssl/oxidetunnel/privkey.pem
 ```
 
-From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui ADDR] [--ui-password PW] [--route NAME] [--password KEY] [--reset-config]`.
+From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui ADDR] [--ui-password PW] [--ui-tls|--no-ui-tls] [--ui-cert PEM --ui-key PEM] [--route NAME] [--password KEY] [--reset-config]`.
 
 - By default the dashboard listens on `127.0.0.1:8787` only; open it through an SSH tunnel:
   `ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>` then `http://127.0.0.1:8787/`.
 - For access from another device on the LAN, re-run the installer with `--lan` (or
-  `--ui 0.0.0.0:8787`). It generates/keeps a dashboard login password, opens the UFW port
-  when UFW is active, and prints the LAN URL. Use this only on a trusted network: the
-  dashboard is plain HTTP, so put it behind a VPN/TLS reverse proxy if it is reachable from
-  the internet, and allow the port in any cloud firewall/security group as well.
+  `--ui 0.0.0.0:8787`). It generates/keeps a dashboard login password, enables HTTPS with a
+  self-signed certificate (persisted under the service data folder) unless you supply
+  `--ui-cert`/`--ui-key`, opens the UFW port when UFW is active, and prints the LAN URL.
+  `--no-ui-tls` forces plain HTTP for a trusted network only. Even with TLS, allow the port
+  in any cloud firewall/security group only if you need LAN/external access.
+- Other options: `--device-ttl-days N` (or `OXIDETUNNEL_DEVICE_TTL_DAYS`) expires device keys
+  after N days; `OXIDETUNNEL_UI_TLS`, `OXIDETUNNEL_UI_CERT`, and
+  `OXIDETUNNEL_UI_KEY` can also be set in the env file.
 - Config: `/etc/oxidetunnel/oxidetunnel.env` · logs: `journalctl -u oxidetunnel -f` ·
   restart: `sudo systemctl restart oxidetunnel` · remove:
   `sudo ./packaging/ubuntu/uninstall.sh [--purge]`.
-- **Updates:** `sudo oxidetunnel --update` downloads the latest tagged GitHub release,
-  re-runs the installer and restarts the service (or re-run the one-liner above).
+- **Updates:** `sudo oxidetunnel --update` downloads the latest tagged GitHub release's
+  `oxidetunnel-src-<version>.tar.gz` and `.sig`, verifies the Ed25519 signature and SHA-256
+  digest, re-runs the installer and restarts the service (or re-run the one-liner above).
 
 ## Connect your phone
 
@@ -166,9 +187,42 @@ From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui AD
 Add more devices with the **new device name** field — each gets an independent access key,
 setup URL and QR, and the dashboard shows which named device is connected. The setup URLs and
 access keys are secrets: keep them private. Use **rotate** to replace a device's key (refresh
-or re-import that device's Remote profile) and **remove** to revoke it for new connections.
-Existing connections stay open until they close. You can remove the last device too — the
-list is then empty until you add a new device, which gets a fresh setup link and QR.
+or re-import that device's Remote profile), **remove** to revoke it, or **revoke all** to
+replace every device key at once. Rotating, removing, revoking all, or a device key expiring
+closes that device's active relayed connections immediately. You can remove the last device
+too — the list is then empty until you add a new device, which gets a fresh setup link and QR.
+
+Device keys never expire by default. Start OxideTunnel with `--device-ttl-days N` (or set
+`OXIDETUNNEL_DEVICE_TTL_DAYS=N` in the env file) to give each key an expiry; rotating a key
+refreshes it, and the dashboard shows the expiry and marks expired devices.
+
+## Security & hardening
+
+- **Dashboard exposure:** loopback (`127.0.0.1:8787`) is the default and does not require a
+  login. Any non-loopback `--ui` requires `--ui-password`; add `--ui-tls` (or set
+  `OXIDETUNNEL_UI_TLS=1`) to serve HTTPS. With no custom `--ui-cert`/`--ui-key`, OxideTunnel
+  generates and persists a self-signed certificate in
+  `<OpenTunnel data>/dashboard-tls/{cert.pem,key.pem}`. The server installer's `--lan`
+  enables TLS automatically. Running plaintext HTTP on a non-loopback address prints a
+  warning because Basic auth and setup links would cross the network unencrypted.
+- **Request validation:** dashboard requests must carry an allowed local/single-label `Host`
+  (IP literals, `localhost`, the machine hostname, or a single-label LAN name; arbitrary
+  dotted domains are rejected to blunt DNS rebinding). `Origin`, when present, must match
+  `Host`, and `Sec-Fetch-Site: cross-site` is rejected. State-changing requests still require
+  the `X-OxideTunnel: 1` header.
+- **Login throttling:** failed dashboard logins are tracked per peer IP with exponential
+  backoff up to 5 minutes, returning `429 Too Many Requests` and `Retry-After` while locked;
+  a successful login clears the counter.
+- **Headers:** responses send `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and a restrictive
+  `Content-Security-Policy`.
+- **Revocation and expiry:** key rotation, device removal, revoke-all, and key expiry cut
+  active relayed connections in addition to blocking new handshakes.
+- **Signed releases:** the updater requires a matching `.sig` asset (base64 Ed25519 signature
+  over the exact file bytes) for the `.exe`, `.deb`, or `oxidetunnel-src-<version>.tar.gz`,
+  verifies it with the public key compiled into the binary, and still checks the SHA-256
+  digest when published. Release `SHA256SUMS` is signed too. The Windows installer is still
+  Authenticode-unsigned for now, so SmartScreen may warn about an unknown publisher.
 
 ## Built from source
 
@@ -186,6 +240,39 @@ The `.deb` can also be built directly on Ubuntu/Debian with Rust installed:
 `./packaging/debian/build.sh` (uses `dpkg-deb`; produces
 `dist/oxidetunnel_<version>_<arch>.deb`). The WSL build uses the `Ubuntu` distro by
 default; set `OXIDETUNNEL_WSL_DISTRO` to pick another.
+
+### Signing a release
+
+The updater verifies Ed25519 signatures with the public key embedded in `src/update.rs`.
+Generate the private signing key once outside the repository (never commit or upload it;
+`.key` files are gitignored as a safety net):
+
+```powershell
+cargo run --release --bin oxidetunnel-sign -- keygen C:\path\to\oxidetunnel-release-signing.key
+# prints the public key hex; put it in RELEASE_PUBLIC_KEY_HEX in src/update.rs before building
+```
+
+After building the Windows `.exe` and Ubuntu `.deb`, create the source archive, signatures,
+and `SHA256SUMS` (run from a clean committed/tagged tree so the source archive matches the
+release):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\release\sign-release.ps1 `
+  -Version 0.4.0 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.0
+```
+
+The script writes `dist/oxidetunnel-src-<version>.tar.gz`, signs the `.exe`, `.deb`, source
+archive, and `SHA256SUMS` with `.sig` files, and prints the `gh release create` upload
+command. Every asset and its `.sig` must be uploaded to the GitHub release, because the
+updater refuses an asset without a valid signature. The signer can also be used directly:
+`oxidetunnel-sign sign <key> <file>...` and
+`oxidetunnel-sign verify <public-key-hex> <file> [sig-file]`.
+
+## Roadmap
+
+Destination policy/ACLs (global and per-device host/CIDR/port allow/deny rules, IP
+resolution checks, link-local/metadata blocking, and dashboard policy view) are the next
+planned hardening milestone; see [ROADMAP.md](ROADMAP.md).
 
 ## License
 

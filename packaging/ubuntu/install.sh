@@ -9,11 +9,16 @@
 #   --route <NAME>        route label: https://<route>.<tunnel-id>.opentunnel.xyz
 #   --password <KEY>      access key for the phone profile (random on first install)
 #   --lan                 serve the dashboard on the LAN at 0.0.0.0:8787
-#                         (generates a login password; opens the UFW port if UFW is active)
+#                         (generates a login password, enables HTTPS with a self-signed
+#                         cert, and opens the UFW port if UFW is active)
 #   --ui <ADDR>           dashboard address (default 127.0.0.1:8787); use
 #                         0.0.0.0:8787 to also serve it on the LAN
 #   --ui-password <PW>    dashboard login password (HTTP Basic, any username).
 #                         Required for a non-loopback --ui; generated if omitted.
+#   --ui-tls              force HTTPS on the dashboard (default for non-loopback --ui)
+#   --no-ui-tls           force plain HTTP (only for loopback or trusted networks)
+#   --ui-cert <PEM>       custom TLS certificate chain (implies --ui-tls)
+#   --ui-key <PEM>        custom TLS private key (must be used with --ui-cert)
 #   --reset-config        ignore the existing env file and write a fresh one
 #   -h, --help            show this help
 #
@@ -27,7 +32,8 @@
 #
 # The dashboard is loopback-only by default (reach it through an SSH tunnel:
 #   ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>   then http://127.0.0.1:8787/).
-# To open it on the LAN instead, pass --lan (or --ui 0.0.0.0:8787).
+# To open it on the LAN instead, pass --lan (or --ui 0.0.0.0:8787). Non-loopback
+# dashboards use HTTPS with a generated self-signed certificate by default.
 set -euo pipefail
 
 usage() {
@@ -39,6 +45,9 @@ ROUTE_ARG=""
 PASSWORD_ARG=""
 UI_ARG=""
 UI_PASSWORD_ARG=""
+UI_TLS_ARG=""
+UI_CERT_ARG=""
+UI_KEY_ARG=""
 RESET_CONFIG=0
 
 while [[ $# -gt 0 ]]; do
@@ -49,6 +58,10 @@ while [[ $# -gt 0 ]]; do
     --lan|--ui-lan) UI_ARG="0.0.0.0:8787"; shift ;;
     --ui) UI_ARG="${2:-}"; shift 2 ;;
     --ui-password) UI_PASSWORD_ARG="${2:-}"; shift 2 ;;
+    --ui-tls) UI_TLS_ARG=1; shift ;;
+    --no-ui-tls) UI_TLS_ARG=0; shift ;;
+    --ui-cert) UI_CERT_ARG="${2:-}"; shift 2 ;;
+    --ui-key) UI_KEY_ARG="${2:-}"; shift 2 ;;
     --reset-config) RESET_CONFIG=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1' (try --help)" >&2; exit 2 ;;
@@ -156,6 +169,28 @@ if [[ $IS_LOOPBACK -eq 0 && -z "$UI_PASSWORD" ]]; then
   UI_PASSWORD_IS_NEW=1
 fi
 
+UI_CERT="${UI_CERT_ARG:-${CURRENT[OXIDETUNNEL_UI_CERT]:-}}"
+UI_KEY="${UI_KEY_ARG:-${CURRENT[OXIDETUNNEL_UI_KEY]:-}}"
+if [[ -n "$UI_CERT" && -z "$UI_KEY" || -z "$UI_CERT" && -n "$UI_KEY" ]]; then
+  echo "error: --ui-cert and --ui-key (or OXIDETUNNEL_UI_CERT / OXIDETUNNEL_UI_KEY) must be given together" >&2
+  exit 2
+fi
+if [[ -n "$UI_CERT" ]]; then
+  UI_TLS=1
+elif [[ -n "$UI_TLS_ARG" ]]; then
+  UI_TLS="$UI_TLS_ARG"
+elif [[ -n "${CURRENT[OXIDETUNNEL_UI_TLS]:-}" ]]; then
+  case "${CURRENT[OXIDETUNNEL_UI_TLS],,}" in
+    1|true|yes|on) UI_TLS=1 ;;
+    *) UI_TLS=0 ;;
+  esac
+elif [[ $IS_LOOPBACK -eq 0 ]]; then
+  UI_TLS=1
+else
+  UI_TLS=0
+fi
+if [[ $UI_TLS -eq 1 ]]; then UI_SCHEME="https"; else UI_SCHEME="http"; fi
+
 # When the dashboard is exposed beyond loopback, open the port in UFW if it is
 # active (and tell the user what to do for other firewalls / cloud groups).
 UFW_STATE="none"
@@ -192,6 +227,11 @@ OXIDETUNNEL_ROUTE=$ROUTE
 # Local proxy listener and dashboard address.
 OXIDETUNNEL_LISTEN=$LISTEN
 OXIDETUNNEL_UI=$UI
+
+# Dashboard transport. Non-loopback dashboards use HTTPS by default with a
+# self-signed certificate generated under the service's OpenTunnel data folder.
+# Set OXIDETUNNEL_UI_TLS=0 only for plaintext HTTP on a trusted network.
+OXIDETUNNEL_UI_TLS=$UI_TLS
 EOF
   if [[ -n "$UI_PASSWORD" ]]; then
     cat <<EOF
@@ -199,6 +239,14 @@ EOF
 # Dashboard login (HTTP Basic: any username + this password). Required because
 # OXIDETUNNEL_UI is not a loopback address; loopback requests never ask for it.
 OXIDETUNNEL_UI_PASSWORD=$UI_PASSWORD
+EOF
+  fi
+  if [[ -n "$UI_CERT" ]]; then
+    cat <<EOF
+
+# Custom dashboard TLS certificate chain and private key.
+OXIDETUNNEL_UI_CERT=$UI_CERT
+OXIDETUNNEL_UI_KEY=$UI_KEY
 EOF
   fi
   if [[ -n "$PROFILE" ]]; then
@@ -245,14 +293,23 @@ else
 fi
 echo "  [profile]   $NAME  (phone profile name from the QR code)"
 if [[ $IS_LOOPBACK -eq 1 ]]; then
-  echo "  [dashboard] http://$UI/  on the server's loopback only"
-  echo "              ssh -L $UI:$UI <user>@<this-server>   then open http://$UI/"
-  echo "              LAN access: re-run with --lan (binds 0.0.0.0:8787, password-protected)"
+  echo "  [dashboard] $UI_SCHEME://$UI/  on the server's loopback only"
+  echo "              ssh -L $UI:$UI <user>@<this-server>   then open $UI_SCHEME://$UI/"
+  echo "              LAN access: re-run with --lan (binds 0.0.0.0:8787, HTTPS + password)"
+  if [[ $UI_TLS -eq 1 ]]; then
+    echo "  [tls]       HTTPS enabled; accept the browser warning for the self-signed certificate"
+  fi
 else
   LAN_IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -vE '^127\.|^::1$|^$' | head -n 1 || true)"
   URL_HOST="${LAN_IP:-<this-server>}"
   if [[ "$URL_HOST" == *:* ]]; then URL_HOST="[$URL_HOST]"; fi
-  echo "  [dashboard] http://$URL_HOST:$UI_PORT/  (listening on $UI)"
+  echo "  [dashboard] $UI_SCHEME://$URL_HOST:$UI_PORT/  (listening on $UI)"
+  if [[ $UI_TLS -eq 1 ]]; then
+    echo "  [tls]       HTTPS enabled (self-signed unless a cert/key is configured)"
+    echo "              the browser will warn until you trust the certificate"
+  else
+    echo "  [warning]   dashboard is plaintext HTTP on the LAN; use --ui-tls to enable HTTPS"
+  fi
   case "$UFW_STATE" in
     opened)
       echo "  [firewall]  ufw: allowed $UI_PORT/tcp"

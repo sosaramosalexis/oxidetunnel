@@ -3,8 +3,9 @@
 //! - `check()` asks the GitHub API for the latest release and compares its tag
 //!   with this binary's version.
 //! - `perform()` downloads that release's installer (Windows `.exe`, Ubuntu/Debian
-//!   `.deb`, falling back to the source tarball), verifies its SHA-256 against the
-//!   digest published by GitHub, and applies it.
+//!   `.deb`, or the signed source tarball for server installs), verifies its
+//!   Ed25519 signature with the key compiled into this binary, verifies its
+//!   SHA-256 against the digest published by GitHub, and applies it.
 //!
 //! Only std processes + curl are used so it works from both the engine and the
 //! Windows tray app without extra dependencies.
@@ -16,8 +17,11 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-pub const REPO: &str = "sosaramosalexis/oxidetunnel";
 const API_LATEST: &str = "https://api.github.com/repos/sosaramosalexis/oxidetunnel/releases/latest";
+/// Ed25519 public key for release assets; the matching private key is kept
+/// outside the repository and only used by `oxidetunnel-sign` at release time.
+pub const RELEASE_PUBLIC_KEY_HEX: &str =
+    "8e67b2570713060a0ca4ed68e2c1ce042eeb9cfc7764a95989e048154c32acdc";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
@@ -28,10 +32,18 @@ pub struct Release {
     pub installer_url: Option<String>,
     pub installer_name: Option<String>,
     pub installer_digest: Option<String>,
+    pub installer_sig_url: Option<String>,
     pub deb_url: Option<String>,
     pub deb_name: Option<String>,
     pub deb_digest: Option<String>,
+    pub deb_sig_url: Option<String>,
+    /// Custom release asset `oxidetunnel-src-<version>.tar.gz` used by the
+    /// server installer; GitHub's auto-generated tag archive is not accepted
+    /// because it has no signature asset.
     pub source_url: Option<String>,
+    pub source_name: Option<String>,
+    pub source_digest: Option<String>,
+    pub source_sig_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,48 +89,52 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     let mut installer_url = None;
     let mut installer_name = None;
     let mut installer_digest = None;
+    let mut installer_sig_url = None;
     let mut deb_url = None;
     let mut deb_name = None;
     let mut deb_digest = None;
-    if let Some(assets) = value["assets"].as_array() {
-        // Prefer the exact installer for this release; fall back to any setup exe.
-        let chosen = assets
-            .iter()
-            .find(|asset| asset["name"].as_str() == Some(expected_installer.as_str()))
-            .or_else(|| {
-                assets.iter().find(|asset| {
-                    asset["name"]
-                        .as_str()
-                        .is_some_and(|name| name.starts_with("oxidetunnel-setup-") && name.ends_with(".exe"))
-                })
-            });
-        if let Some(asset) = chosen {
-            installer_url = asset["browser_download_url"].as_str().map(str::to_string);
-            installer_name = asset["name"].as_str().map(str::to_string);
-            installer_digest = asset["digest"]
+    let mut deb_sig_url = None;
+    let mut source_url = None;
+    let mut source_name = None;
+    let mut source_digest = None;
+    let mut source_sig_url = None;
+    let assets: &[serde_json::Value] = value["assets"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+    // Prefer the exact installer for this release; fall back to any setup exe.
+    let chosen = find_asset(assets, &expected_installer).or_else(|| {
+        assets.iter().find(|asset| {
+            asset["name"]
                 .as_str()
-                .filter(|digest| !digest.is_empty())
-                .map(str::to_string);
-        }
-        let expected_deb = format!("oxidetunnel_{version_text}_{arch}.deb");
-        let chosen_deb = assets.iter().find(|asset| {
-            asset["name"].as_str().is_some_and(|name| {
-                name == expected_deb
-                    || (name.starts_with("oxidetunnel_") && name.ends_with(".deb"))
-            })
-        });
-        if let Some(asset) = chosen_deb {
-            deb_url = asset["browser_download_url"].as_str().map(str::to_string);
-            deb_name = asset["name"].as_str().map(str::to_string);
-            deb_digest = asset["digest"]
-                .as_str()
-                .filter(|digest| !digest.is_empty())
-                .map(str::to_string);
-        }
+                .is_some_and(|name| name.starts_with("oxidetunnel-setup-") && name.ends_with(".exe"))
+        })
+    });
+    if let Some(asset) = chosen {
+        installer_url = asset_url(asset);
+        installer_name = asset_name(asset);
+        installer_digest = asset_digest(asset);
+        installer_sig_url = installer_name.as_deref().and_then(|name| find_sig_url(assets, name));
     }
-    let source_url = Some(format!(
-        "https://github.com/{REPO}/archive/refs/tags/{tag}.tar.gz"
-    ));
+
+    let expected_deb = format!("oxidetunnel_{version_text}_{arch}.deb");
+    let chosen_deb = assets.iter().find(|asset| {
+        asset["name"].as_str().is_some_and(|name| {
+            name == expected_deb || (name.starts_with("oxidetunnel_") && name.ends_with(".deb"))
+        })
+    });
+    if let Some(asset) = chosen_deb {
+        deb_url = asset_url(asset);
+        deb_name = asset_name(asset);
+        deb_digest = asset_digest(asset);
+        deb_sig_url = deb_name.as_deref().and_then(|name| find_sig_url(assets, name));
+    }
+
+    let expected_source = format!("oxidetunnel-src-{version_text}.tar.gz");
+    if let Some(asset) = find_asset(assets, &expected_source) {
+        source_url = asset_url(asset);
+        source_name = asset_name(asset);
+        source_digest = asset_digest(asset);
+        source_sig_url = source_name.as_deref().and_then(|name| find_sig_url(assets, name));
+    }
 
     Ok(Release {
         tag,
@@ -127,11 +143,122 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
         installer_url,
         installer_name,
         installer_digest,
+        installer_sig_url,
         deb_url,
         deb_name,
         deb_digest,
+        deb_sig_url,
         source_url,
+        source_name,
+        source_digest,
+        source_sig_url,
     })
+}
+
+fn find_asset<'a>(assets: &'a [serde_json::Value], name: &str) -> Option<&'a serde_json::Value> {
+    assets.iter().find(|asset| asset["name"].as_str() == Some(name))
+}
+
+fn asset_name(asset: &serde_json::Value) -> Option<String> {
+    asset["name"].as_str().map(str::to_string)
+}
+
+fn asset_url(asset: &serde_json::Value) -> Option<String> {
+    asset["browser_download_url"].as_str().map(str::to_string)
+}
+
+fn asset_digest(asset: &serde_json::Value) -> Option<String> {
+    asset["digest"]
+        .as_str()
+        .filter(|digest| !digest.is_empty())
+        .map(str::to_string)
+}
+
+fn find_sig_url(assets: &[serde_json::Value], asset_name: &str) -> Option<String> {
+    let sig_name = format!("{asset_name}.sig");
+    find_asset(assets, &sig_name).and_then(asset_url)
+}
+
+/// Verifies an Ed25519 signature (base64) over exact bytes against a hex public key.
+pub fn verify_signature_bytes(
+    data: &[u8],
+    signature_base64: &str,
+    public_key_hex: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let signature = base64::engine::general_purpose::STANDARD
+        .decode(signature_base64.trim())
+        .map_err(|error| format!("release signature is not valid base64: {error}"))?;
+    let public_key = hex::decode(public_key_hex.trim())
+        .map_err(|error| format!("release public key is not valid hex: {error}"))?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public_key)
+        .verify(data, &signature)
+        .map_err(|_| "release signature verification failed".to_string())
+}
+
+/// Verifies a downloaded file against its detached `<file>.sig` asset.
+pub fn verify_release_signature(file: &Path, sig_path: &Path) -> Result<(), String> {
+    let data = fs::read(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    let sig_text = fs::read_to_string(sig_path)
+        .map_err(|error| format!("cannot read {}: {error}", sig_path.display()))?;
+    verify_signature_bytes(&data, &sig_text, RELEASE_PUBLIC_KEY_HEX)
+        .map_err(|error| format!("{error} for {}; update cancelled", file.display()))
+}
+
+/// Downloads a release asset and its detached signature, refusing to return
+/// success unless the signature verifies. The signature stays alongside the
+/// file for diagnostics only when verification fails; successful downloads
+/// remove it.
+fn download_release_asset(url: &str, sig_url: Option<&str>, dest: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(dest);
+    let dest_text = dest.to_string_lossy().to_string();
+    run_curl(&[
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "600",
+        "-o",
+        &dest_text,
+        url,
+    ])?;
+
+    let Some(sig_url) = sig_url else {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "release asset {} has no Ed25519 signature (.sig); update cancelled",
+            dest.display()
+        ));
+    };
+    let mut sig_os = dest.as_os_str().to_os_string();
+    sig_os.push(".sig");
+    let sig_path = PathBuf::from(sig_os);
+    let sig_text = sig_path.to_string_lossy().to_string();
+    if let Err(error) = run_curl(&[
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "-o",
+        &sig_text,
+        sig_url,
+    ]) {
+        let _ = fs::remove_file(dest);
+        let _ = fs::remove_file(&sig_path);
+        return Err(format!("could not download the release signature: {error}"));
+    }
+    if let Err(error) = verify_release_signature(dest, &sig_path) {
+        let _ = fs::remove_file(dest);
+        let _ = fs::remove_file(&sig_path);
+        return Err(error);
+    }
+    let _ = fs::remove_file(&sig_path);
+    Ok(())
 }
 
 fn run_curl(args: &[&str]) -> Result<Vec<u8>, String> {
@@ -229,22 +356,7 @@ fn update_windows(release: &Release) -> Result<String, String> {
     let dir = updates_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let installer = dir.join(&name);
-    let _ = fs::remove_file(&installer);
-
-    let url_text = url.to_string();
-    let installer_text = installer.to_string_lossy().to_string();
-    run_curl(&[
-        "-fsSL",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "600",
-        "-o",
-        &installer_text,
-        &url_text,
-    ])?;
+    download_release_asset(url, release.installer_sig_url.as_deref(), &installer)?;
 
     if let Some(expected) = release.installer_digest.as_deref() {
         let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
@@ -328,20 +440,25 @@ fn update_unix(release: &Release) -> Result<String, String> {
     let dir = updates_dir().join(format!("src-{}", release.version_text));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-    let archive = dir.join("source.tar.gz");
+    let archive = dir.join(
+        release
+            .source_name
+            .as_deref()
+            .unwrap_or("oxidetunnel-src.tar.gz"),
+    );
+    download_release_asset(url, release.source_sig_url.as_deref(), &archive)?;
+    if let Some(expected) = release.source_digest.as_deref() {
+        let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
+        let actual = sha256_file(&archive)?;
+        if actual != expected {
+            let _ = fs::remove_file(&archive);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!(
+                "downloaded source archive failed its SHA-256 check (expected {expected}, got {actual}); update cancelled"
+            ));
+        }
+    }
     let archive_text = archive.to_string_lossy().to_string();
-    run_curl(&[
-        "-fsSL",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "600",
-        "-o",
-        &archive_text,
-        url,
-    ])?;
 
     let tar_status = Command::new("tar")
         .args(["-xzf", &archive_text, "-C", &dir.to_string_lossy()])
@@ -381,18 +498,7 @@ fn update_deb(release: &Release, url: &str, name: &str) -> Result<String, String
     fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let deb = dir.join(name);
     let deb_text = deb.to_string_lossy().to_string();
-    run_curl(&[
-        "-fsSL",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "600",
-        "-o",
-        &deb_text,
-        url,
-    ])?;
+    download_release_asset(url, release.deb_sig_url.as_deref(), &deb)?;
 
     if let Some(expected) = release.deb_digest.as_deref() {
         let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
@@ -453,9 +559,18 @@ mod tests {
                 { "name": "oxidetunnel-setup-0.2.3.exe",
                   "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel-setup-0.2.3.exe",
                   "digest": "sha256:abc123" },
+                { "name": "oxidetunnel-setup-0.2.3.exe.sig",
+                  "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel-setup-0.2.3.exe.sig" },
                 { "name": "oxidetunnel_0.2.3_amd64.deb",
                   "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel_0.2.3_amd64.deb",
-                  "digest": "sha256:def456" }
+                  "digest": "sha256:def456" },
+                { "name": "oxidetunnel_0.2.3_amd64.deb.sig",
+                  "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel_0.2.3_amd64.deb.sig" },
+                { "name": "oxidetunnel-src-0.2.3.tar.gz",
+                  "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel-src-0.2.3.tar.gz",
+                  "digest": "sha256:src789" },
+                { "name": "oxidetunnel-src-0.2.3.tar.gz.sig",
+                  "browser_download_url": "https://github.com/x/y/releases/download/v0.2.3/oxidetunnel-src-0.2.3.tar.gz.sig" }
             ]
         }"#;
         let release = parse_release(json).unwrap();
@@ -465,10 +580,15 @@ mod tests {
         assert_eq!(release.installer_name.as_deref(), Some("oxidetunnel-setup-0.2.3.exe"));
         assert_eq!(release.installer_digest.as_deref(), Some("sha256:abc123"));
         assert!(release.installer_url.unwrap().ends_with("oxidetunnel-setup-0.2.3.exe"));
+        assert!(release.installer_sig_url.unwrap().ends_with("oxidetunnel-setup-0.2.3.exe.sig"));
         assert_eq!(release.deb_name.as_deref(), Some("oxidetunnel_0.2.3_amd64.deb"));
         assert_eq!(release.deb_digest.as_deref(), Some("sha256:def456"));
         assert!(release.deb_url.unwrap().ends_with("oxidetunnel_0.2.3_amd64.deb"));
-        assert!(release.source_url.unwrap().ends_with("/archive/refs/tags/v0.2.3.tar.gz"));
+        assert!(release.deb_sig_url.unwrap().ends_with("oxidetunnel_0.2.3_amd64.deb.sig"));
+        assert_eq!(release.source_name.as_deref(), Some("oxidetunnel-src-0.2.3.tar.gz"));
+        assert_eq!(release.source_digest.as_deref(), Some("sha256:src789"));
+        assert!(release.source_url.unwrap().ends_with("oxidetunnel-src-0.2.3.tar.gz"));
+        assert!(release.source_sig_url.unwrap().ends_with("oxidetunnel-src-0.2.3.tar.gz.sig"));
     }
 
     #[test]
@@ -476,7 +596,29 @@ mod tests {
         let release = parse_release(r#"{"tag_name":"v0.2.3","assets":[]}"#).unwrap();
         assert!(release.installer_url.is_none());
         assert!(release.installer_digest.is_none());
+        assert!(release.installer_sig_url.is_none());
         assert!(release.deb_url.is_none());
         assert!(release.deb_digest.is_none());
+        assert!(release.deb_sig_url.is_none());
+        assert!(release.source_url.is_none());
+        assert!(release.source_sig_url.is_none());
+    }
+
+    #[test]
+    fn verifies_ed25519_release_signatures() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key_hex = hex::encode(key_pair.public_key().as_ref());
+        let payload = b"oxidetunnel release payload";
+        let signature =
+            base64::engine::general_purpose::STANDARD.encode(key_pair.sign(payload).as_ref());
+
+        assert!(verify_signature_bytes(payload, &signature, &public_key_hex).is_ok());
+        assert!(verify_signature_bytes(b"tampered payload", &signature, &public_key_hex).is_err());
+        assert!(verify_signature_bytes(payload, "not base64", &public_key_hex).is_err());
     }
 }

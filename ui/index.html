@@ -155,6 +155,7 @@
   .tag { display: inline-block; font-size: 11px; color: var(--text-3); border: 1px solid var(--line-2); border-radius: 2px; padding: 1px 6px; white-space: nowrap; }
   .tag.on { color: var(--accent); border-color: #6b4026; background: var(--accent-soft); }
   .tag.mac { color: var(--text-3); border-color: var(--line); }
+  .tag.bad { color: #fca5a5; border-color: #4a2525; background: rgba(239, 68, 68, 0.12); }
 
   /* ---------- phone setup ---------- */
   .locked { border: 1px dashed var(--line-2); border-radius: 2px; padding: 26px 18px 24px; text-align: center; background: var(--inset); }
@@ -175,7 +176,7 @@
   .dev-row .dev-meta { width: 100%; color: var(--text-3); font-size: 11.5px; }
   .dev-row .dev-actions { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-left: auto; }
   .tbtn.sm { padding: 3px 7px; font-size: 11px; }
-  .add-device { display: flex; gap: 8px; margin-top: 12px; }
+  .add-device { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
   .add-device input {
     flex: 1; min-width: 0; font: inherit; font-size: 12.5px; color: var(--text); background: var(--inset);
     border: 1px solid var(--line-2); border-radius: 2px; padding: 7px 10px; outline: none;
@@ -311,6 +312,7 @@
           <div class="add-device">
             <input id="newDeviceName" type="text" maxlength="40" placeholder="new device name (e.g. tablet)" autocomplete="off" spellcheck="false">
             <button id="addDevice" class="tbtn primary" type="button"><span class="swap"><span class="a">add device</span><span class="b">create key + qr</span></span></button>
+            <button id="revokeAll" class="tbtn danger" type="button" title="Issue new keys for every device and terminate all active connections"><span class="swap"><span class="a">revoke all</span><span class="b">cut every connection</span></span></button>
           </div>
           <div id="deviceReveal" class="reveal-panel" style="display:none">
             <div class="reveal-head">
@@ -331,7 +333,7 @@
             </div>
           </div>
           <div id="setupInactive" style="display:none" class="note"></div>
-          <div class="note">every device gets its own access key, setup link and qr. <b>rotate</b> issues a new key for that device (refresh or re-import its profile); existing connections keep running until they close. <b>remove</b> stops that key from working for new connections. You can remove the last device too; add a new one to get a fresh setup link and qr.</div>
+          <div class="note">every device gets its own access key, setup link and qr. <b>rotate</b> issues a new key and immediately terminates that device's active connections; refresh or re-import its profile before reconnecting. <b>remove</b> disables the key and immediately terminates its active connections. <b>revoke all</b> rotates every device key and cuts all active connections at once. You can remove the last device too; add a new one to get a fresh setup link and qr.</div>
         </div>
       </section>
 
@@ -685,6 +687,7 @@
 
     const deviceSig = JSON.stringify([busy, state.enabled, showQr, devices.map((d) => [
       d.id, d.name, d.profile, d.url, d.active, d.total, d.last_seen, d.last_ip,
+      d.expires_at, d.expired,
     ])]);
     if (deviceSig !== lastDevicesSignature) {
       lastDevicesSignature = deviceSig;
@@ -697,8 +700,15 @@
           const li = el('li', 'dev-row');
           const main = el('div', 'dev-main');
           main.appendChild(el('span', 'id', device.name));
-          main.appendChild(el('span', 'tag' + (device.active > 0 ? ' on' : ''), device.active > 0 ? device.active + ' active' : 'idle'));
+          if (device.expired) {
+            main.appendChild(el('span', 'tag bad', 'expired'));
+          } else {
+            main.appendChild(el('span', 'tag' + (device.active > 0 ? ' on' : ''), device.active > 0 ? device.active + ' active' : 'idle'));
+          }
           main.appendChild(el('span', 'tag', device.total + ' total'));
+          if (device.expires_at && !device.expired) {
+            main.appendChild(el('span', 'tag', 'expires ' + new Date(device.expires_at * 1000).toLocaleString()));
+          }
           if (device.last_ip) main.appendChild(el('span', 'tag mac', device.last_ip));
           li.appendChild(main);
 
@@ -879,7 +889,7 @@
       return;
     }
     if (action === 'rotate') {
-      if (!confirm('issue a new access key for "' + device.name + '"?\n\nits profile must be refreshed or re-imported before new connections work. existing connections stay open until they close.')) return;
+      if (!confirm('issue a new access key for "' + device.name + '"?\n\nits active connections will be terminated immediately, and its profile must be refreshed or re-imported before new connections work.')) return;
       busy = true;
       render();
       try {
@@ -894,7 +904,7 @@
       return;
     }
     if (action === 'remove') {
-      if (!confirm('remove device "' + device.name + '"?\n\nits access key stops working for new connections. existing connections stay open until they close.')) return;
+      if (!confirm('remove device "' + device.name + '"?\n\nits access key is disabled and its active connections are terminated immediately.')) return;
       busy = true;
       render();
       try {
@@ -935,7 +945,25 @@
     }
   }
 
+  async function revokeAll() {
+    if (!state || busy) return;
+    if (!confirm('revoke all device keys?\n\nevery device gets a new key and all active connections are terminated immediately. every device must refresh or re-import its profile before it can reconnect.')) return;
+    busy = true;
+    render();
+    try {
+      state = await postJson('/api/devices/revoke-all', {});
+      clearReveal();
+      toast('all device keys revoked');
+    } catch (e) {
+      toast('revoke all failed: ' + e.message);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   $('powerBtn').addEventListener('click', toggleVpn);
+  $('revokeAll').addEventListener('click', revokeAll);
   $('hideSetup').addEventListener('click', hideSetup);
   $('copyRevealUrl').addEventListener('click', () => {
     const device = (state && state.devices || []).find((d) => d.id === revealedDeviceId);
