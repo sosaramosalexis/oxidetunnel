@@ -12,7 +12,7 @@ fn embed_windows_resources() {
     resource.set_icon("assets/oxidetunnel.ico");
     resource.set("ProductName", "OxideTunnel");
     resource.set("FileDescription", "OxideTunnel - OpenTunnel exit proxy");
-    resource.set("CompanyName", "OxideTunnel contributors");
+    resource.set("CompanyName", "Sosa 64bit Fix");
     resource.set("LegalCopyright", "MIT License");
 
     // rc.exe is not always on PATH; point winresource at the newest Windows SDK

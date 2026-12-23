@@ -67,7 +67,7 @@ Priority: optional
 Architecture: $ARCH
 Depends: libc6 (>= 2.31)
 Recommends: xdg-utils
-Maintainer: OxideTunnel contributors <oxidetunnel@users.noreply.github.com>
+Maintainer: Sosa 64bit Fix <oxidetunnel@users.noreply.github.com>
 Homepage: https://github.com/sosaramosalexis/oxidetunnel
 Description: VPN-style exit proxy over OpenTunnel
  OxideTunnel runs a personal exit proxy for a phone running sing-box,

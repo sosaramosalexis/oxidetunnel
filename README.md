@@ -92,7 +92,7 @@ For a normal Ubuntu/Debian desktop (no Rust needed). Download
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
 
 ```bash
-sudo apt install ./oxidetunnel_0.4.1_amd64.deb
+sudo apt install ./oxidetunnel_0.4.2_amd64.deb
 ```
 
 (or double-click it in *Files*). The package:
@@ -260,7 +260,7 @@ release):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\release\sign-release.ps1 `
-  -Version 0.4.1 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.1
+  -Version 0.4.2 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.2
 ```
 
 The script writes `dist/oxidetunnel-src-<version>.tar.gz`, signs the `.exe`, `.deb`, source
