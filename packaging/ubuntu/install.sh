@@ -19,6 +19,8 @@
 #   --no-ui-tls           force plain HTTP (only for loopback or trusted networks)
 #   --ui-cert <PEM>       custom TLS certificate chain (implies --ui-tls)
 #   --ui-key <PEM>        custom TLS private key (must be used with --ui-cert)
+#   --no-auto-update      disable the daily signed update check
+#   --auto-update         enable the daily signed update check (default)
 #   --reset-config        ignore the existing env file and write a fresh one
 #   -h, --help            show this help
 #
@@ -29,6 +31,7 @@
 #   4. creates the system user "oxidetunnel" with state in /var/lib/oxidetunnel
 #   5. creates /etc/oxidetunnel/oxidetunnel.env (kept on re-run; flags override single keys)
 #   6. installs and starts oxidetunnel.service (enabled at boot, restarts on failure)
+#   7. enables a daily systemd timer that applies signed releases with `--update`
 #
 # The dashboard is loopback-only by default (reach it through an SSH tunnel:
 #   ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>   then http://127.0.0.1:8787/).
@@ -48,6 +51,7 @@ UI_PASSWORD_ARG=""
 UI_TLS_ARG=""
 UI_CERT_ARG=""
 UI_KEY_ARG=""
+AUTO_UPDATE_ARG=""
 RESET_CONFIG=0
 
 while [[ $# -gt 0 ]]; do
@@ -62,6 +66,8 @@ while [[ $# -gt 0 ]]; do
     --no-ui-tls) UI_TLS_ARG=0; shift ;;
     --ui-cert) UI_CERT_ARG="${2:-}"; shift 2 ;;
     --ui-key) UI_KEY_ARG="${2:-}"; shift 2 ;;
+    --auto-update) AUTO_UPDATE_ARG=1; shift ;;
+    --no-auto-update) AUTO_UPDATE_ARG=0; shift ;;
     --reset-config) RESET_CONFIG=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1' (try --help)" >&2; exit 2 ;;
@@ -81,6 +87,10 @@ fi
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 UNIT_SRC="$REPO_DIR/packaging/ubuntu/oxidetunnel.service"
 UNIT_DST="/etc/systemd/system/oxidetunnel.service"
+UPDATE_SERVICE_SRC="$REPO_DIR/packaging/ubuntu/oxidetunnel-update.service"
+UPDATE_SERVICE_DST="/etc/systemd/system/oxidetunnel-update.service"
+UPDATE_TIMER_SRC="$REPO_DIR/packaging/ubuntu/oxidetunnel-update.timer"
+UPDATE_TIMER_DST="/etc/systemd/system/oxidetunnel-update.timer"
 SERVICE_USER="oxidetunnel"
 CONFIG_DIR="/etc/oxidetunnel"
 ENV_FILE="$CONFIG_DIR/oxidetunnel.env"
@@ -191,6 +201,17 @@ else
 fi
 if [[ $UI_TLS -eq 1 ]]; then UI_SCHEME="https"; else UI_SCHEME="http"; fi
 
+if [[ -n "$AUTO_UPDATE_ARG" ]]; then
+  AUTO_UPDATE="$AUTO_UPDATE_ARG"
+elif [[ -n "${CURRENT[OXIDETUNNEL_AUTO_UPDATE]:-}" ]]; then
+  case "${CURRENT[OXIDETUNNEL_AUTO_UPDATE],,}" in
+    1|true|yes|on) AUTO_UPDATE=1 ;;
+    *) AUTO_UPDATE=0 ;;
+  esac
+else
+  AUTO_UPDATE=1
+fi
+
 # When the dashboard is exposed beyond loopback, open the port in UFW if it is
 # active (and tell the user what to do for other firewalls / cloud groups).
 UFW_STATE="none"
@@ -232,6 +253,9 @@ OXIDETUNNEL_UI=$UI
 # self-signed certificate generated under the service's OpenTunnel data folder.
 # Set OXIDETUNNEL_UI_TLS=0 only for plaintext HTTP on a trusted network.
 OXIDETUNNEL_UI_TLS=$UI_TLS
+
+# Daily signed update check (systemd timer; 0 disables it).
+OXIDETUNNEL_AUTO_UPDATE=$AUTO_UPDATE
 EOF
   if [[ -n "$UI_PASSWORD" ]]; then
     cat <<EOF
@@ -262,9 +286,17 @@ chmod 0640 "$ENV_FILE"
 # --- 5. systemd unit ---------------------------------------------------------
 echo "==> Installing and starting oxidetunnel.service..."
 install -Dm0644 "$UNIT_SRC" "$UNIT_DST"
+install -Dm0644 "$UPDATE_SERVICE_SRC" "$UPDATE_SERVICE_DST"
+install -Dm0644 "$UPDATE_TIMER_SRC" "$UPDATE_TIMER_DST"
 systemctl daemon-reload
 systemctl enable oxidetunnel.service >/dev/null
 systemctl restart oxidetunnel.service
+if [[ $AUTO_UPDATE -eq 1 ]]; then
+  echo "==> Enabling daily signed update checks..."
+  systemctl enable --now oxidetunnel-update.timer >/dev/null
+else
+  systemctl disable --now oxidetunnel-update.timer >/dev/null 2>&1 || true
+fi
 
 # --- 6. Report ---------------------------------------------------------------
 echo "==> Waiting for the tunnel to come up (first run issues a certificate, ~1 minute)..."
@@ -286,6 +318,11 @@ echo
 echo "[+] OxideTunnel is installed and enabled at boot"
 echo
 echo "  [service]   oxidetunnel.service  ($SERVICE_STATE)"
+if [[ $AUTO_UPDATE -eq 1 ]]; then
+  echo "  [updates]   daily automatic signed update check enabled"
+else
+  echo "  [updates]   automatic updates disabled (run: sudo oxidetunnel --update)"
+fi
 if [[ -n "$PUBLIC_URL" ]]; then
   echo "  [tunnel]    $PUBLIC_URL  (route '$ROUTE')"
 else
@@ -336,7 +373,7 @@ echo
 echo "  dashboard   on/off switch, per-device keys/QR/setup links, traffic graphs, visitor networks, LAN devices, activity"
 echo "  config      $ENV_FILE   (edit, then: sudo systemctl restart oxidetunnel)"
 echo "  logs        journalctl -u oxidetunnel -f"
-echo "  update      git pull && sudo ./packaging/ubuntu/install.sh   (keeps env + tunnel identity)"
+echo "  update      sudo oxidetunnel --update   (signed releases; runs daily automatically)"
 echo "  remove      sudo ./packaging/ubuntu/uninstall.sh [--purge]"
 echo
 echo "  phone       sing-box for Android: Dashboard -> Profiles -> + -> Scan QR code"

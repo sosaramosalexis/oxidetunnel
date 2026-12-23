@@ -92,7 +92,7 @@ For a normal Ubuntu/Debian desktop (no Rust needed). Download
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
 
 ```bash
-sudo apt install ./oxidetunnel_0.4.0_amd64.deb
+sudo apt install ./oxidetunnel_0.4.1_amd64.deb
 ```
 
 (or double-click it in *Files*). The package:
@@ -154,7 +154,7 @@ curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/pa
 curl -fsSL https://raw.githubusercontent.com/sosaramosalexis/oxidetunnel/main/packaging/ubuntu/get.sh | sudo bash -s -- --lan --ui-cert /etc/ssl/oxidetunnel/fullchain.pem --ui-key /etc/ssl/oxidetunnel/privkey.pem
 ```
 
-From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui ADDR] [--ui-password PW] [--ui-tls|--no-ui-tls] [--ui-cert PEM --ui-key PEM] [--route NAME] [--password KEY] [--reset-config]`.
+From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui ADDR] [--ui-password PW] [--ui-tls|--no-ui-tls] [--ui-cert PEM --ui-key PEM] [--auto-update|--no-auto-update] [--route NAME] [--password KEY] [--reset-config]`.
 
 - By default the dashboard listens on `127.0.0.1:8787` only; open it through an SSH tunnel:
   `ssh -L 127.0.0.1:8787:127.0.0.1:8787 <user>@<server>` then `http://127.0.0.1:8787/`.
@@ -173,6 +173,8 @@ From a clone: `sudo ./packaging/ubuntu/install.sh [--lan] [--name home] [--ui AD
 - **Updates:** `sudo oxidetunnel --update` downloads the latest tagged GitHub release's
   `oxidetunnel-src-<version>.tar.gz` and `.sig`, verifies the Ed25519 signature and SHA-256
   digest, re-runs the installer and restarts the service (or re-run the one-liner above).
+  The server installer also enables `oxidetunnel-update.timer`, which runs that signed
+  update check daily with a random delay; disable it with `--no-auto-update`.
 
 ## Connect your phone
 
@@ -258,7 +260,7 @@ release):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\release\sign-release.ps1 `
-  -Version 0.4.0 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.0
+  -Version 0.4.1 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.1
 ```
 
 The script writes `dist/oxidetunnel-src-<version>.tar.gz`, signs the `.exe`, `.deb`, source

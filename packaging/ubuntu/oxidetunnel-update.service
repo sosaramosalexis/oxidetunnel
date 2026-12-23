@@ -1,0 +1,10 @@
+[Unit]
+Description=OxideTunnel signed automatic update check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=OXIDETUNNEL_NO_OPEN=1
+ExecStart=/usr/local/bin/oxidetunnel --update
+Nice=10

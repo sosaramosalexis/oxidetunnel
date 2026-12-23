@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily OxideTunnel signed update check
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=oxidetunnel-update.service
+
+[Install]
+WantedBy=timers.target
