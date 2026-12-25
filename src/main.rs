@@ -33,11 +33,14 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast::error::RecvError, watch};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
-use wire::{CMD_TCP, KEY_LEN, constant_time_eq, parse_key, password_key, read_handshake_any};
+use wire::{
+    CMD_TCP, CMD_UDP, KEY_LEN, UdpFrame, constant_time_eq, parse_key, password_key,
+    read_handshake_any, read_udp_frame, write_udp_frame,
+};
 
 type AnyError = Box<dyn Error + Send + Sync>;
 
@@ -48,6 +51,10 @@ const DEFAULT_API: &str = "https://opentunnel.xyz";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-destination send timeout for relayed UDP packets (including QUIC).
+const UDP_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum distinct UDP destinations tracked in one Trojan UDP association.
+const MAX_UDP_DESTINATIONS: usize = 256;
 const MAX_ACTIVITY: usize = 200;
 /// Number of one-second samples kept for the dashboard graphs (60 seconds).
 const HISTORY_LEN: usize = 60;
@@ -1935,9 +1942,43 @@ async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
     let _device_guard = state.begin_device_connection(&device_id, visitor_ip.as_deref());
     let device_name = profile.name.clone();
 
+    if request.command == CMD_UDP {
+        let target_text = format_target(&request.host, request.port);
+        state.active_connections.fetch_add(1, Ordering::Relaxed);
+        state.total_connections.fetch_add(1, Ordering::Relaxed);
+        eprintln!("oxidetunnel: [local exit {peer}] ({device_name}) UDP {target_text}");
+        state.push_activity("open", format!("[{device_name}] UDP {target_text}"));
+        let result = relay_udp(
+            inbound_reader,
+            &state,
+            &device_id,
+            &device_key,
+            enabled_rx,
+            revision_rx,
+        )
+        .await;
+        state.active_connections.fetch_sub(1, Ordering::Relaxed);
+        match result {
+            Ok(stats) => {
+                let message = format!(
+                    "UDP {target_text} closed (sent {} B / {} packets, received {} B / {} packets)",
+                    stats.bytes_up, stats.packets_up, stats.bytes_down, stats.packets_down
+                );
+                eprintln!("oxidetunnel: [local exit {peer}] ({device_name}) {message}");
+                state.push_activity("closed", format!("[{device_name}] {message}"));
+            }
+            Err(error) => {
+                let message = format!("UDP {target_text} relay error: {error}");
+                eprintln!("oxidetunnel: [local exit {peer}] ({device_name}) {message}");
+                state.push_activity("error", format!("[{device_name}] {message}"));
+            }
+        }
+        return;
+    }
+
     if request.command != CMD_TCP {
         let message = format!(
-            "rejected command 0x{:02x} (only TCP CONNECT is supported; UDP does not travel over OpenTunnel)",
+            "rejected command 0x{:02x} (only TCP CONNECT and UDP ASSOCIATE are supported)",
             request.command
         );
         eprintln!("oxidetunnel: [local exit {peer}] {message}");
@@ -1945,11 +1986,7 @@ async fn handle_connection(inbound: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    let target_text = if request.host.contains(':') {
-        format!("[{}]:{}", request.host, request.port)
-    } else {
-        format!("{}:{}", request.host, request.port)
-    };
+    let target_text = format_target(&request.host, request.port);
 
     let mut outbound = match tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -2036,6 +2073,213 @@ async fn wait_for_device_revocation(
             return;
         }
     }
+}
+
+fn format_target(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[derive(Default)]
+struct UdpStats {
+    bytes_up: u64,
+    bytes_down: u64,
+    packets_up: u64,
+    packets_down: u64,
+}
+
+struct UdpReply {
+    source: SocketAddr,
+    payload: Vec<u8>,
+}
+
+fn is_transient_udp_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+/// Resolves one UDP destination (preferring IPv4 because the exit has no IPv6
+/// upstream) and returns a connected socket for it.
+async fn open_udp_destination(host: &str, port: u16) -> Result<UdpSocket, String> {
+    let resolved = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| format!("UDP resolve {host}:{port} timed out"))?
+        .map_err(|error| format!("UDP resolve {host}:{port} failed: {error}"))?;
+    let mut addresses: Vec<SocketAddr> = resolved.collect();
+    addresses.sort_by_key(|address| !address.is_ipv4());
+    let mut last_error = None;
+    for address in addresses {
+        let bind = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        match UdpSocket::bind(bind).await {
+            Ok(socket) => match socket.connect(address).await {
+                Ok(()) => return Ok(socket),
+                Err(error) => {
+                    last_error = Some(format!("UDP connect to {address} failed: {error}"));
+                }
+            },
+            Err(error) => last_error = Some(format!("UDP bind for {address} failed: {error}")),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| format!("UDP destination {host}:{port} has no addresses")))
+}
+
+/// Relays Trojan UDP ASSOCIATE frames over one inbound TCP stream. The OpenTunnel
+/// bridge stays TCP-only, so UDP datagrams are carried as framed packets inside
+/// the Trojan stream; each destination gets a connected local UDP socket.
+async fn relay_udp(
+    inbound: BufReader<TcpStream>,
+    state: &Arc<AppState>,
+    device_id: &str,
+    device_key: &[u8; KEY_LEN],
+    mut enabled_rx: watch::Receiver<bool>,
+    mut revision_rx: watch::Receiver<u64>,
+) -> Result<UdpStats, String> {
+    let (mut read_half, mut write_half) = tokio::io::split(inbound);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<UdpFrame, String>>(256);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<UdpReply>(512);
+
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_udp_frame(&mut read_half).await {
+                Ok(frame) => {
+                    if frame_tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(wire::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    let _ = frame_tx
+                        .send(Err(format!("UDP frame read failed: {error}")))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let revoke_state = Arc::clone(state);
+    let revoke_id = device_id.to_string();
+    let revoke_key = *device_key;
+    let mut revoke_task = tokio::spawn(async move {
+        wait_for_device_revocation(&revoke_state, &mut revision_rx, &revoke_id, &revoke_key).await;
+    });
+
+    let mut destinations: HashMap<(String, u16), Arc<UdpSocket>> = HashMap::new();
+    let mut receivers = tokio::task::JoinSet::new();
+    let mut stats = UdpStats::default();
+
+    let result = loop {
+        tokio::select! {
+            frame = frame_rx.recv() => {
+                let Some(frame) = frame else {
+                    break Ok(stats);
+                };
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => break Err(error),
+                };
+                let key = (frame.host.to_ascii_lowercase(), frame.port);
+                let socket = if let Some(socket) = destinations.get(&key) {
+                    Arc::clone(socket)
+                } else {
+                    if destinations.len() >= MAX_UDP_DESTINATIONS {
+                        break Err(format!(
+                            "too many UDP destinations in one association (max {MAX_UDP_DESTINATIONS})"
+                        ));
+                    }
+                    match open_udp_destination(&frame.host, frame.port).await {
+                        Ok(socket) => {
+                            let socket = Arc::new(socket);
+                            destinations.insert(key, Arc::clone(&socket));
+                            let receiver_socket = Arc::clone(&socket);
+                            let receiver_tx = reply_tx.clone();
+                            receivers.spawn(async move {
+                                let mut buffer = vec![0u8; 65535];
+                                loop {
+                                    match receiver_socket.recv_from(&mut buffer).await {
+                                        Ok((length, source)) => {
+                                            let payload = buffer[..length].to_vec();
+                                            if receiver_tx.send(UdpReply { source, payload }).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(error) if is_transient_udp_error(&error) => continue,
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                            socket
+                        }
+                        Err(error) => break Err(error),
+                    }
+                };
+                match tokio::time::timeout(UDP_SEND_TIMEOUT, socket.send(&frame.payload)).await {
+                    Ok(Ok(sent)) => {
+                        stats.bytes_up += sent as u64;
+                        stats.packets_up += 1;
+                        state.bytes_up.fetch_add(sent as u64, Ordering::Relaxed);
+                    }
+                    Ok(Err(error)) if is_transient_udp_error(&error) => {
+                        eprintln!("oxidetunnel: UDP send to {} transient error: {error}", format_target(&frame.host, frame.port));
+                    }
+                    Ok(Err(error)) => {
+                        break Err(format!("UDP send to {} failed: {error}", format_target(&frame.host, frame.port)));
+                    }
+                    Err(_) => {
+                        eprintln!("oxidetunnel: UDP send to {} timed out; dropping datagram", format_target(&frame.host, frame.port));
+                    }
+                }
+            }
+            reply = reply_rx.recv() => {
+                let Some(reply) = reply else {
+                    break Err("UDP receiver tasks ended unexpectedly".into());
+                };
+                let host = reply.source.ip().to_string();
+                if let Err(error) = write_udp_frame(&mut write_half, &host, reply.source.port(), &reply.payload).await {
+                    break Err(format!("UDP write to phone failed: {error}"));
+                }
+                stats.bytes_down += reply.payload.len() as u64;
+                stats.packets_down += 1;
+                state.bytes_down.fetch_add(reply.payload.len() as u64, Ordering::Relaxed);
+            }
+            _ = async { let _ = enabled_rx.wait_for(|enabled| !*enabled).await; } => {
+                break Err("VPN turned off".into());
+            }
+            _ = &mut revoke_task => {
+                break Err("device key revoked, removed or expired".into());
+            }
+        }
+    };
+
+    reader_task.abort();
+    revoke_task.abort();
+    receivers.abort_all();
+    let _ = reader_task.await;
+    let _ = revoke_task.await;
+    while receivers.join_next().await.is_some() {}
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -2990,22 +3234,100 @@ mod tests {
     }
 
     #[test]
-    fn singbox_template_rejects_ipv6_and_udp_after_dns_hijack() {
-        // The exit host has no IPv6 route and OpenTunnel carries TCP only, so
-        // the phone profile must reject IPv6 destinations and non-DNS UDP
-        // immediately (apps then fall back to IPv4/TCP without stalling).
+    fn singbox_template_rejects_ipv6_and_relays_udp_after_dns_hijack() {
+        // The exit has no IPv6 route, so IPv6 destinations are still rejected.
+        // UDP (including QUIC/HTTP3) now travels through Trojan UDP ASSOCIATE
+        // and the OpenTunnel TCP bridge, so it must not be rejected.
         let value: serde_json::Value = serde_json::from_str(SINGBOX_TEMPLATE).unwrap();
         let rules = value["route"]["rules"].as_array().expect("route rules");
         let position = |predicate: &dyn Fn(&serde_json::Value) -> bool| rules.iter().position(|rule| predicate(rule));
         let sniff = position(&|r| r["action"] == "sniff").expect("sniff rule");
         let hijack = position(&|r| r["protocol"] == "dns" && r["action"] == "hijack-dns").expect("hijack-dns rule");
         let reject_v6 = position(&|r| r["ip_version"] == 6 && r["action"] == "reject").expect("reject IPv6 rule");
-        let reject_udp = position(&|r| r["network"] == "udp" && r["action"] == "reject").expect("reject UDP rule");
         assert!(sniff < hijack, "sniff must run before hijack-dns");
-        assert!(hijack < reject_v6 && hijack < reject_udp, "DNS hijack must run before the reject rules so DNS keeps working");
+        assert!(hijack < reject_v6, "DNS hijack must run before the reject rules so DNS keeps working");
+        assert!(
+            !rules.iter().any(|r| r["network"] == "udp" && r["action"] == "reject"),
+            "UDP must no longer be rejected"
+        );
+        assert!(
+            !rules.iter().any(|r| r["protocol"] == "quic"),
+            "QUIC must not be rejected"
+        );
         assert_eq!(value["route"]["final"], "proxy");
         assert_eq!(value["dns"]["strategy"], "ipv4_only");
-        assert_eq!(value["outbounds"][0]["network"], "tcp");
+        let networks = value["outbounds"][0]["network"]
+            .as_array()
+            .expect("trojan network should list tcp and udp");
+        assert!(networks.iter().any(|network| network == "tcp"));
+        assert!(networks.iter().any(|network| network == "udp"));
+    }
+
+    #[tokio::test]
+    async fn relay_udp_round_trips_datagrams_to_the_phone() {
+        let state = test_state();
+        let device_key = password_key("old-password");
+        let (mut client, server) = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = TcpStream::connect(address).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            (client, server)
+        };
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_address = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let Ok((length, from)) = echo.recv_from(&mut buffer).await else {
+                    break;
+                };
+                if echo.send_to(&buffer[..length], from).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let relay_state = Arc::clone(&state);
+        let relay_handle = tokio::spawn(async move {
+            relay_udp(
+                BufReader::new(server),
+                &relay_state,
+                "dev00001",
+                &device_key,
+                relay_state.enabled.subscribe(),
+                relay_state.profiles_revision.subscribe(),
+            )
+            .await
+        });
+
+        let payloads: [&[u8]; 2] = [b"ping-quic", b"second-datagram"];
+        for payload in payloads {
+            write_udp_frame(&mut client, "127.0.0.1", echo_address.port(), payload)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), read_udp_frame(&mut client))
+                .await
+                .expect("UDP relay reply timed out")
+                .unwrap();
+            assert_eq!(reply.host, "127.0.0.1");
+            assert_eq!(reply.port, echo_address.port());
+            assert_eq!(reply.payload, payload);
+        }
+        client.shutdown().await.unwrap();
+        let stats = tokio::time::timeout(Duration::from_secs(5), relay_handle)
+            .await
+            .expect("UDP relay task timed out")
+            .unwrap()
+            .unwrap();
+        let total_bytes: u64 = payloads.iter().map(|payload| payload.len() as u64).sum();
+        assert_eq!(stats.packets_up, 2);
+        assert_eq!(stats.packets_down, 2);
+        assert_eq!(stats.bytes_up, total_bytes);
+        assert_eq!(stats.bytes_down, total_bytes);
+        assert_eq!(state.bytes_up.load(Ordering::Relaxed), total_bytes);
+        assert_eq!(state.bytes_down.load(Ordering::Relaxed), total_bytes);
+        echo_task.abort();
     }
 
     #[test]

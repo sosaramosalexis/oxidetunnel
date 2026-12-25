@@ -43,7 +43,7 @@ QR codes stay hidden until you reveal one.</sub>
   reaching its expiry closes that device's active relayed connections right away.
 - **Signed updates** — release assets and `SHA256SUMS` carry Ed25519 signatures verified
   before install, in addition to SHA-256 digest checks.
-- **TCP only** — no UDP (QUIC/HTTP3 falls back to TCP; games/VoIP over UDP won't work).
+- **TCP + UDP** — TCP CONNECT and Trojan UDP ASSOCIATE (for QUIC/HTTP3, games, VoIP, and other UDP traffic) are relayed through the OpenTunnel TCP bridge. IPv6 destinations are still rejected because the exit has no IPv6 route.
 
 ## Built on / runs on
 
@@ -92,7 +92,7 @@ For a normal Ubuntu/Debian desktop (no Rust needed). Download
 [latest release](https://github.com/sosaramosalexis/oxidetunnel/releases/latest), then:
 
 ```bash
-sudo apt install ./oxidetunnel_0.4.2_amd64.deb
+sudo apt install ./oxidetunnel_0.4.3_amd64.deb
 ```
 
 (or double-click it in *Files*). The package:
@@ -260,7 +260,7 @@ release):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\release\sign-release.ps1 `
-  -Version 0.4.2 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.2
+  -Version 0.4.3 -KeyPath C:\path\to\oxidetunnel-release-signing.key -Ref v0.4.3
 ```
 
 The script writes `dist/oxidetunnel-src-<version>.tar.gz`, signs the `.exe`, `.deb`, source

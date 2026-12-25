@@ -42,7 +42,7 @@
       "server": "__TUNNEL_HOST__",
       "server_port": 443,
       "password": "__ACCESS_KEY__",
-      "network": "tcp",
+      "network": ["tcp", "udp"],
       "domain_resolver": "dns-bootstrap",
       "tls": {
         "enabled": true,
@@ -65,14 +65,6 @@
       },
       {
         "ip_version": 6,
-        "action": "reject"
-      },
-      {
-        "network": "udp",
-        "action": "reject"
-      },
-      {
-        "protocol": "quic",
         "action": "reject"
       }
     ],

@@ -17,13 +17,12 @@
 use std::fmt;
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Length of `hex(SHA-224(password))`, the authentication key Trojan clients send.
 pub const KEY_LEN: usize = 56;
 
 pub const CMD_TCP: u8 = 0x01;
-#[allow(dead_code)] // documented value; the server rejects it explicitly
 pub const CMD_UDP: u8 = 0x03;
 
 const ATYP_IPV4: u8 = 0x01;
@@ -149,6 +148,88 @@ where
     read_crlf(reader).await?;
 
     let command = reader.read_u8().await?;
+    let (host, port) = read_addr_port(reader).await?;
+    read_crlf(reader).await?;
+
+    Ok((Request { command, host, port }, index))
+}
+
+/// One datagram inside a Trojan UDP ASSOCIATE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpFrame {
+    pub host: String,
+    pub port: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Reads one Trojan UDP packet: SOCKS5 address/port, u16 payload length,
+/// CRLF, then the payload bytes.
+pub async fn read_udp_frame<R>(reader: &mut R) -> Result<UdpFrame, Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let (host, port) = read_addr_port(reader).await?;
+    let length = reader.read_u16().await?;
+    read_crlf(reader).await?;
+    let mut payload = vec![0u8; length as usize];
+    reader.read_exact(&mut payload).await?;
+    Ok(UdpFrame {
+        host,
+        port,
+        payload,
+    })
+}
+
+/// Writes one Trojan UDP packet, accepting either an IP literal or a domain.
+pub async fn write_udp_frame<W>(
+    writer: &mut W,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if payload.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDP payload exceeds 65535 bytes",
+        ));
+    }
+    let mut frame = Vec::with_capacity(1 + 256 + 2 + 2 + 2 + payload.len());
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => {
+            frame.push(ATYP_IPV4);
+            frame.extend_from_slice(&address.octets());
+        }
+        Ok(std::net::IpAddr::V6(address)) => {
+            frame.push(ATYP_IPV6);
+            frame.extend_from_slice(&address.octets());
+        }
+        Err(_) => {
+            let bytes = host.as_bytes();
+            if bytes.is_empty() || bytes.len() > u8::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP destination domain must be 1-255 bytes",
+                ));
+            }
+            frame.push(ATYP_DOMAIN);
+            frame.push(bytes.len() as u8);
+            frame.extend_from_slice(bytes);
+        }
+    }
+    frame.extend_from_slice(&port.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(b"\r\n");
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await
+}
+
+async fn read_addr_port<R>(reader: &mut R) -> Result<(String, u16), Error>
+where
+    R: AsyncRead + Unpin,
+{
     let host = match reader.read_u8().await? {
         ATYP_IPV4 => {
             let mut octets = [0u8; 4];
@@ -172,9 +253,7 @@ where
         _ => return Err(Error::Malformed("unknown address type")),
     };
     let port = reader.read_u16().await?;
-    read_crlf(reader).await?;
-
-    Ok((Request { command, host, port }, index))
+    Ok((host, port))
 }
 
 async fn read_crlf<R>(reader: &mut R) -> Result<(), Error>
@@ -274,10 +353,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parses_udp_command_for_caller_to_reject() {
+    async fn parses_udp_command_for_relay() {
         let bytes = request_bytes(CMD_UDP, ATYP_IPV4, &[1, 1, 1, 1], 53);
         let request = parse(bytes, &KEY).await.unwrap();
         assert_eq!(request.command, CMD_UDP);
+        assert_eq!(request.host, "1.1.1.1");
+        assert_eq!(request.port, 53);
+    }
+
+    #[tokio::test]
+    async fn udp_frame_round_trips_ipv4_ipv6_and_domain() {
+        for (host, port, payload) in [
+            ("203.0.113.7", 443, &b"quic-v4"[..]),
+            ("2001:db8::1", 8443, &b"quic-v6"[..]),
+            ("example.com", 53, &b"dns-query"[..]),
+        ] {
+            let (mut writer, mut reader) = tokio::io::duplex(4096);
+            let expected_host = host.to_string();
+            let expected_payload = payload.to_vec();
+            let feeder = tokio::spawn(async move {
+                write_udp_frame(&mut writer, host, port, payload)
+                    .await
+                    .unwrap();
+            });
+            let frame = read_udp_frame(&mut reader).await.unwrap();
+            feeder.await.unwrap();
+            assert_eq!(frame.host, expected_host);
+            assert_eq!(frame.port, port);
+            assert_eq!(frame.payload, expected_payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_udp_frame() {
+        let (mut writer, mut reader) = tokio::io::duplex(512);
+        let feeder = tokio::spawn(async move {
+            // IPv4 127.0.0.1:80, length 3, then bad CRLF bytes.
+            writer
+                .write_all(&[ATYP_IPV4, 127, 0, 0, 1, 0, 80, 0, 3, b'X', b'X', b'X'])
+                .await
+                .unwrap();
+        });
+        let error = read_udp_frame(&mut reader).await.unwrap_err();
+        feeder.await.unwrap();
+        assert!(matches!(error, Error::Malformed(_)));
+
+        let (mut writer, mut reader) = tokio::io::duplex(512);
+        let feeder = tokio::spawn(async move {
+            writer.write_all(&[0x09, 0, 0]).await.unwrap();
+        });
+        let error = read_udp_frame(&mut reader).await.unwrap_err();
+        feeder.await.unwrap();
+        assert!(matches!(error, Error::Malformed(_)));
     }
 
     #[tokio::test]
